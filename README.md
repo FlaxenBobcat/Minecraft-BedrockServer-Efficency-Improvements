@@ -103,7 +103,25 @@ Where the server thread's time goes at 200 bots with 0.3.0 (one profile, 78 ms p
 | Other packets | 4% |
 | Locator bar | 5% |
 
-Earlier versions:
+### Players spread out
+
+Version 0.4.0, one run each, with priority for the server over the bots on the same 4 cores. This is the load that the plugin
+can do least about: every player keeps their own piece of the world running (blocks, mobs, light), and that is the game itself.
+
+| Bots | TPS | CPU time of the server thread per tick |
+|---|---|---|
+| 25, walking, far from each other | 20.0 | 40 ms |
+| 40, the same | 16.4 | 58 ms |
+| 40, view distance 10 instead of 32 | 18.1 | 53 ms |
+| 40, without the plugin | 15.0 | 64 ms |
+| 200 told to walk out from spawn in all directions (27 of them never got the order) | 11.3 | 73 ms |
+
+Everyone standing still at spawn, while more and more join: about 20 TPS up to 200 players, 19 at 256, 10 to 14 at 306 to
+363. **500 bots did not get in:** from about 310 on, others left or failed to log in as fast as new ones came. By then two
+threads of the server are full: the one with the game and the one with the network. The latter goes through the connections
+of all players for every packet it sends.
+
+### Earlier versions
 
 | Bots | Measured for | Without the plugin | With version 0.2.0 |
 |---|---|---|---|

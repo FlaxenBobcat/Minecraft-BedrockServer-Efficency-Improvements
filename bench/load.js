@@ -38,6 +38,8 @@ const procCpu = pid => Object.values(threadTimes(pid)).reduce((a, t) => a + t.cp
   await until('server start', 60, () => { if (s.done !== undefined) throw new Error('server ended ' + s.done + '\n' + s.log.slice(-2000)); return /Server started/.test(s.log) })
   const pid = Number(execSync(`pgrep -f '^${srv}/bedrock_server'`).toString().trim().split('\n')[0])
   const tell = l => s.stdin.write(l + '\n')
+  // --priority: the server goes before the bots when the cores are full, as if they ran on another machine
+  if (args.priority) fs.writeFileSync(`/proc/${pid}/autogroup`, '-15')
   for (const c of (args.setup || '').split(';').filter(Boolean)) tell(c.trim())
   await sleep(1500)
   // The bots, as the console runs them: many in one program.
@@ -57,15 +59,41 @@ const procCpu = pid => Object.values(threadTimes(pid)).reduce((a, t) => a + t.cp
   }
   const spawned = b => { try { return fs.readFileSync(path.join(b.home, 'bots', b.name, 'bot.log'), 'utf8').includes('Spawned. ') } catch { return false } }
   const t0 = Date.now(); let started = 0
-  for (const b of all) {
+  // --order fan: each bot walks away from the middle in its own direction, --far blocks, as soon as it is in the game.
+  // --spread n: they are put apart from each other first, up to n blocks from the middle.
+  const start = i => { const a = i * 2.39996, r = Number(args.spread || 0) * Math.sqrt((i + 0.5) / n); return [Math.cos(a) * r, Math.sin(a) * r] }
+  const walking = new Set(), put = new Map()
+  const walk = async () => {
+    for (const [i, b] of all.entries()) {
+      if (walking.has(i) || i >= started || !spawned(b)) continue
+      if (args.spread) {
+        if (!put.has(i)) { put.set(i, Date.now()); tell(`effect ${b.name} resistance 30 5 true`); tell(`tp ${b.name} ${start(i).map(Math.round).join(' 180 ')}`) }
+        if (Date.now() - put.get(i) < 8000) continue  // still falling
+      }
+      const a = i * 2.39996, far = Number(args.far || 400), o = args.spread ? start(i) : [103, -27]
+      const r = await b.post(`/bot/${b.name}/command`, { name: 'goto', args: [o[0] + Math.cos(a) * far, o[1] + Math.sin(a) * far].map(x => String(Math.round(x))) }).catch(e => ({ error: String(e) }))
+      if (!r.error) walking.add(i)
+    }
+  }
+  let walks = args.order === 'fan'
+  const walker = (async () => { while (walks) { await walk(); await sleep(500) } })()
+  for (const [i, b] of all.entries()) {
     const r = await b.post('/api/start', { name: b.name, anyway: true }); if (r.error) say(`${b.name}: ${r.error}`)
     started++
     await sleep(Number(args['join-gap']))
     await until('room', 90, () => { if (s.done !== undefined) throw new Error('server died ' + s.done + '\n' + s.log.slice(-3000)); return all.slice(0, started).filter(x => !spawned(x)).length < Number(args.joining || 500) }).catch(e => { if (/died/.test(e)) throw e; say('slow to join') })
   }
-  await until('all in', 60, () => all.every(spawned)).catch(() => {})
+  if (args.spread) tell('gamerule falldamage false')
+  await until('all in', Number(args['all-in'] || 60), () => all.every(spawned)).catch(() => {})
   say(`${all.filter(spawned).length}/${n} bots in after ${((Date.now() - t0) / 1000).toFixed(0)} s`)
-  const file = args.order === 'none' ? null : args.order
+  // Where everyone is, from the server
+  const where = async () => { const from = s.log.length; tell('querytarget @a'); await sleep(1500); return [...s.log.slice(from).replace(/^\[[^\]]*\]:? ?/gm, '').matchAll(/"position"\s*:\s*\{\s*"x"\s*:\s*([-\d.e]+),\s*"y"\s*:\s*([-\d.e]+),\s*"z"\s*:\s*([-\d.e]+)/g)].map(m => [Number(m[1]), Number(m[3])]) }
+  const middle = v => { const f = k => v.map(p => p[k]).sort((x, y) => x - y)[v.length >> 1]; return [f(0), f(1)] }
+  const spreadOut = (v, c) => { const q = v.map(p => Math.hypot(p[0] - c[0], p[1] - c[1])).sort((x, y) => x - y), near = v.map(p => v.filter(o => Math.hypot(p[0] - o[0], p[1] - o[1]) < 64).length - 1); return `${v.length} players, distance from the middle: half within ${q[v.length >> 1]?.toFixed(0)}, furthest ${q.at(-1)?.toFixed(0)} blocks; others within 64 blocks of each: ${(near.reduce((x, y) => x + y, 0) / v.length).toFixed(1)}` }
+  // --order fan: each bot walks away from the middle in its own direction, --far blocks. --spread n: they are first put apart, n blocks around.
+  const centre = args.spread ? [0, 0] : [103, -27]
+  if (args.order === 'fan') say(`before: ${spreadOut(await where(), centre)}`)
+  const file = ['none', 'fan'].includes(args.order) ? null : args.order
   if (file) for (const [i, b] of all.entries()) {
     const a = file === 'mix' ? [['mine', ['wood', '32']], ['mine', ['cobble', '64']], ['goto', [String((i * 37) % 200 - 100), String((i * 53) % 200 - 100)]], ['mine', ['dirt', '64']]][i % 4]
       : file === 'roam' ? ['goto', [String((i * 97) % 400 - 200), String((i * 61) % 400 - 200)]] : [file.split(' ')[0], file.split(' ').slice(1)]
@@ -81,6 +109,7 @@ const procCpu = pid => Object.values(threadTimes(pid)).reduce((a, t) => a + t.cp
   for (let i = 0; i < Number(args.seconds); i++) {
     if (args.ab && i % B === 0) { const on = [0, 3].includes((i / B) % 4); tell(args.ab === true ? `threads ${on ? 'on' : 'off'}` : args.ab.split('|')[on ? 0 : 1]); phases.push({ on, t: Date.now() / 1000 }) }
     await sleep(1000); if (s.done !== undefined) throw new Error('server died: ' + s.done + '\n' + s.log.slice(-3000)) }
+  walks = false
   const to = Date.now() / 1000, z = threadTimes(pid), bz = kids.slice(1, 1 + P).map(k => procCpu(k.pid)), wall = to - from
   const rows = fs.readFileSync(env.BENCH_CSV, 'utf8').trim().split('\n').slice(1).map(l => l.split(',').map(Number)).filter(r => r[0] >= from && r[0] <= to)
   const ms = rows.map(r => r[2]).sort((x, y) => x - y), q = p => ms[Math.min(ms.length - 1, Math.floor(p * ms.length))]
@@ -96,6 +125,7 @@ const procCpu = pid => Object.values(threadTimes(pid)).reduce((a, t) => a + t.cp
     say(`AB ${what}: on ${mean(phases.filter(f => f.on).map(f => f.ms)).toFixed(1)} ms, off ${mean(phases.filter(f => !f.on).map(f => f.ms)).toFixed(1)} ms; saves ${m.toFixed(1)} ± ${se.toFixed(1)} ms (standard error, ${d.length} pairs): ${d.map(x => x.toFixed(1)).join(' ')}`)
     }
   }
+  if (args.order === 'fan') say(`after: ${spreadOut(await where(), centre)}`)
   const act = fs.readFileSync(env.BENCH_CSV, 'utf8').trim().split('\n').slice(1).map(l => l.split(',')).filter(r => r[4]).map(r => Number(r[4]))
   const by = {}
   for (const [t, v] of Object.entries(z)) { const d = v.cpu - (a[t]?.cpu || 0); const k = Number(t) === pid ? 'process' : v.name; (by[k] ||= []).push(d / wall * 100) }
