@@ -13,10 +13,12 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 #include <pthread.h>
+#include <sched.h>
 
 #include "bds.h"
 #include "compress.h"
@@ -315,6 +317,9 @@ struct Online {
     std::vector<std::uint32_t> users;  // everyone's entity
     const void *control = nullptr;     // what all of their references share
     std::vector<char *> players;       // those who are there; all of them are ServerPlayers, which tell when they go
+    // While everyone is being pushed, nobody moves yet: where players are then, one list for each side of their boxes
+    std::array<std::vector<float>, 6> boxes;
+    std::vector<int> dimensions;
 };
 
 struct Location {  // to be sent: where a player is, or that it is hidden
@@ -364,6 +369,11 @@ struct State {
     patch::Hook tick_players, update_waypoint, create_connection, send_player_location, update_place;
     patch::Hook locator_tick;
     patch::Hook touch_others, look_around;
+    patch::SlotHook push_everyone;
+    bool asked_priority = false;
+    int old_policy = 0;
+    sched_param old_priority{};
+    bool pushing = false;
     bool touching = false;        // a player is looking for what it touches, which does not matter to other players
     bool may_skip_touched = false;
     std::uint64_t looked = 0;     // times the server wanted to work out who sees what
@@ -812,6 +822,30 @@ void deliverTo(void *peer)
     }
 }
 
+// The game waits for nothing but its own thread, so that one goes before all others on the machine. Threads that it starts
+// do not. Needs a server that runs as root, or with CAP_SYS_NICE.
+void raisePriority()
+{
+    auto &s = *g;
+    if (!s.settings.priority || std::thread::hardware_concurrency() < 4) {
+        return;
+    }
+    s.old_policy = sched_getscheduler(0);
+    if (s.old_policy < 0 || sched_getparam(0, &s.old_priority) != 0) {
+        return;
+    }
+    const sched_param lowest{.sched_priority = sched_get_priority_min(SCHED_FIFO)};
+    s.totals.priority = sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &lowest) == 0;
+}
+
+void lowerPriority()
+{
+    if (g->totals.priority) {
+        sched_setscheduler(0, g->old_policy, &g->old_priority);
+        g->totals.priority = false;
+    }
+}
+
 // Whatever reaches a peer another way must find the collected packets already written
 void sendPacket(void *peer, const std::string &data, int reliability, int compressibility)
 {
@@ -849,8 +883,12 @@ void updateConnections(void *network, void *players)
     if (++s.server_ticks % 20 == 0) {
         compress::setLevel(manyPlayers() && PART(2097152) ? 1 : 6);
     }
+    if (!s.asked_priority) {
+        s.asked_priority = true;
+        raisePriority();
+    }
     if (s.server_ticks % 10 == 0) {
-        sockets::update(PART(524288), PART(4194304));
+        sockets::update(PART(524288), true);
     }
     s.update_connections.original<UpdateConnectionsFn>()(network, players);
     if (!all) {
@@ -1707,6 +1745,7 @@ void listOnline()
     auto &o = s.online;
     o.users.clear();
     o.players.clear();
+    o.boxes[0].clear();
     const auto active = *s.active_players;
     if (active.first == active.last) {
         return;
@@ -2687,6 +2726,57 @@ void destroyPlayer(void *player)
     return true;
 }
 
+// Calls f for the players whose box touches this one, while everyone is being pushed
+template <typename F>
+void pushedPlayers(int dimension, const std::array<float, 3> &low, const std::array<float, 3> &high, F &&f)
+{
+    auto &o = g->online;
+    const auto count = o.players.size();
+    if (o.boxes[0].size() != count) {
+        for (auto &side : o.boxes) {
+            side.resize(count);
+        }
+        o.dimensions.assign(count, -1);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto *box = at<const float *>(o.players[i], bds::ActorBox);
+            for (std::size_t k = 0; k < 6; ++k) {
+                o.boxes[k][i] = box[k];
+            }
+            const auto *registry = at<const void *>(o.players[i], bds::ActorRegistry);
+            if (placeOf(registry, bds::RegistrySparse, at<std::uint32_t>(o.players[i], bds::ActorEntity)) <
+                at<std::size_t>(registry, bds::RegistryAlive)) {
+                o.dimensions[i] = dimensionOf(o.players[i]);
+            }
+        }
+    }
+    constexpr std::size_t kTogether = 16;
+    const std::array<const float *, 6> b{o.boxes[0].data(), o.boxes[1].data(), o.boxes[2].data(),
+                                         o.boxes[3].data(), o.boxes[4].data(), o.boxes[5].data()};
+    for (std::size_t begin = 0; begin < count; begin += kTogether) {
+        const auto n = std::min(kTogether, count - begin);
+        std::array<int, kTogether> apart{};
+        int all = -1;
+        for (std::size_t j = 0; j < n; ++j) {
+            const auto i = begin + j;
+            apart[j] = -(int{b[0][i] >= high[0]} | int{low[0] >= b[3][i]} | int{b[1][i] >= high[1]} |
+                         int{low[1] >= b[4][i]} | int{b[2][i] >= high[2]} | int{low[2] >= b[5][i]});
+            all &= apart[j];
+        }
+        for (std::size_t j = 0; !all && j < n; ++j) {
+            if (apart[j] || o.dimensions[begin + j] != dimension) {
+                continue;
+            }
+            auto *player = o.players[begin + j];
+            const auto *registry = at<const void *>(player, bds::ActorRegistry);
+            if (placeOf(registry, bds::RegistrySparse, at<std::uint32_t>(player, bds::ActorEntity)) <
+                    at<std::size_t>(registry, bds::RegistryAlive) &&
+                !at<bool>(player, bds::ActorRemoved) && !f(player)) {
+                return;
+            }
+        }
+    }
+}
+
 void askPlayers(int dimension, bool (*f)(void *, void *), void *object)
 {
     const auto ask = [=](char *player) { return f(object, player); };
@@ -2703,7 +2793,10 @@ void askPlayers(int dimension, bool (*f)(void *, void *), void *object)
             return !(mine[0] >= high[0] || low[0] >= mine[3] || mine[1] >= high[1] || low[1] >= mine[4] ||
                      mine[2] >= high[2] || low[2] >= mine[5]);
         };
-        if (PART(65536)) {
+        if (g->pushing) {
+            pushedPlayers(dimension, low, high, ask);
+        }
+        else if (PART(65536)) {
             walkPlayers<bds::ActorBox>(dimension, ask, touches);
         }
         else {
@@ -2848,6 +2941,22 @@ void eachPlayer(const void *dimension, bool (*f)(void *, void *), void *object)
     }
 #endif
     askPlayers(id, f, object);
+}
+
+// Lets everyone push whom they touch
+std::uintptr_t pushEveryone(void *system, void *context)
+{
+    auto &s = *g;
+    const auto original = s.push_everyone.original<std::uintptr_t (*)(void *, void *)>();
+    if (!onServerThread() || !PART(4194304)) {
+        return original(system, context);
+    }
+    TIMED(push_everyone);
+    s.online.boxes[0].clear();
+    s.pushing = true;
+    const auto result = original(system, context);
+    s.pushing = false;
+    return result;
 }
 
 // A player looks for entities that it touches, such as items to pick up. The server also lists all players there and then
@@ -3160,6 +3269,8 @@ std::string enable(const Settings &settings, const endstone::PluginManager &plug
              n.send.install(address(bds::Send), reinterpret_cast<void *>(&send)) &&
              n.touch_others.install(address(bds::TouchOthers), reinterpret_cast<void *>(&touchOthers),
                                     bds::TouchOthersPrologue) &&
+             n.push_everyone.install(reinterpret_cast<void **>(n.base + bds::PushEveryoneSlot),
+                                     reinterpret_cast<void *>(&pushEveryone)) &&
              sockets::start(n.base) &&
              n.look_around.install(address(bds::LookAround), reinterpret_cast<void *>(&lookAround),
                                    bds::LookAroundPrologue) &&
@@ -3191,10 +3302,12 @@ void disable()
     }
     deliverAll();
     settle();
+    lowerPriority();
     compress::stop();
     sockets::stop();
     g->look_around.remove();
     g->touch_others.remove();
+    g->push_everyone.remove();
     g->each_player.remove();
     g->tick_players.remove();
     g->update_waypoint.remove();

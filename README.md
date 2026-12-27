@@ -19,6 +19,9 @@ online, BDS spends most of each tick on one thread working out who gets which pa
 - **Compression:** the server compresses what it sends to all players on one thread. Now several do that ahead of it.
 - **Network:** for every packet it sends or receives, the server's network thread goes through the connections of all
   players. It is spared that wherever it leads to nothing.
+- **Priority:** the thread that runs the game goes before everything else on the machine, so it does not wait for a free
+  core. This needs 4 cores or more and a server that runs as root (or with `CAP_SYS_NICE`); `/threads` says whether it works.
+  If other programs on the machine matter as much as the server, set `priority = false`.
 - **From 100 players on,** some things are done less often: what players see is worked out 10 times a second instead of 20
   (an entity can show up 50 ms later), the locator bar is updated 5 times a second, and compression is quicker but weaker
   (roughly 10 % more data to send). `many_players = false` turns this off.
@@ -54,6 +57,7 @@ restart. The log should say `Active with N worker thread(s)`. Back up your world
 | `fast_lookup` | `true` | The lookup table |
 | `batching` | `true` | Collecting packets; the threads need this |
 | `compress` | `true` | Compressing on several threads |
+| `priority` | `true` | The game thread goes before everything else on the machine |
 | `many_players` | `true` | Doing some things less often from 100 players on |
 
 Coming from an older version, replace the `.so` and restart. A `config.toml` that is there already stays as it is, and the new
@@ -65,6 +69,20 @@ settings are on unless you add them.
 
 Server and bots shared one 4-core machine, so these numbers vary between runs. Bots were mining and walking near spawn,
 except where noted. A tick has to take under 50 ms for 20 ticks per second (TPS).
+
+Version 0.6.0 and 0.5.0, 200 bots mining and walking near spawn, two runs of 25 s each, in turn. "Tick" is what the server
+reports as its tick time (MSPT):
+
+| | TPS | Tick, average | Tick, 95 % are below |
+|---|---|---|---|
+| 0.5.0 | 20.0, 19.0 | 35, 44 ms | 61, 81 ms |
+| 0.6.0 | 20.0, 19.8 | 29, 32 ms | 44, 53 ms |
+
+Most of that comes from priority. The bots run on the same 4 cores (2.1 GHz); where nothing else needs the cores, expect less.
+Another server with 200 bots reached 16 TPS and 64 ms with 0.5.0, so measure on your own.
+
+Everyone standing still at spawn is much easier: with 0.6.0, 283 bots ran at 20.0 TPS with ticks of 20 ms on average (95 %
+below 33 ms). 300 were asked for; the others did not get in within 7 minutes.
 
 Version 0.5.0, everyone standing at spawn, one run each. "Tick" is what the server reports as its tick time (MSPT):
 

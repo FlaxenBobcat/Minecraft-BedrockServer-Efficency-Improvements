@@ -42,6 +42,9 @@ inline constexpr Fn CanSeeThunk{0xcc79d00, 18, 0x36637a73c2ed989fULL};       // 
 inline constexpr Fn CanSee{0x9be8160, 354, 0xecbfea040d5ef96bULL};           // Player: the same
 // A player looks for entities it touches, and tells each of those that it sees. ServerPlayer's own answer to that is only a
 // return, so players need not be looked for. And once a tick: which entities players see now, and telling them.
+// The system that lets players and mobs push each other
+inline constexpr Fn PushEveryone{0x70709d0, 69, 0xe35f1e3005ccb461ULL};
+inline constexpr std::uintptr_t PushEveryoneSlot = 0xfa33cc8;
 inline constexpr Fn TouchOthers{0xc1327d0, 288, 0x41323678e3a6555aULL};
 inline constexpr Fn TouchedNothing{0xb736850, 1, 0xaf647e4c8602ffd2ULL};
 inline constexpr Fn LookAround{0xcb0fa40, 732, 0xba1f29f2088e2b60ULL};
@@ -104,7 +107,7 @@ inline constexpr Fn All[] = {GetServerPlayer, SendToMultiple,  SendInternal,    
                              CanSeePosition,  CollectNear,     AddNear,         MoveDelta,
                              ShowInChunks,    UpdateConnections, AddTouching,  AnyoneNear,
                              AnyoneNearChunk, AddMoveRecipient, MayTellOfMove, MoveSettings,
-                             TouchOthers,     TouchedNothing,  LookAround,
+                             TouchOthers,     TouchedNothing,  LookAround,      PushEveryone,
                              SocketSendTo,    PortSentPacket,  IceSentPacket,
                              DtlsSentPacket,  RtpSentPacket,   PortGetConnection};
 

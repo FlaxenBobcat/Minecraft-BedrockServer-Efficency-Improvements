@@ -20,6 +20,7 @@ struct Settings {
     bool fast_lookup = true;
     bool batching = true;
     bool compress = true;       // on several threads, instead of one for all players
+    bool priority = true;       // for the thread that runs the game, over all others on the machine
     bool many_players = true;   // do some things less often from 100 players on
 };
 
@@ -32,6 +33,7 @@ struct Totals {
     std::uint64_t sends = 0;     // packet × player
     std::uint64_t direct = 0;    // sends that had to go the usual way
     std::uint64_t compressed = 0, compressed_late = 0;  // batches, and those the server's own thread had to do
+    bool priority = false;       // that thread has it now
     bool terrain_wrong = false;  // terrain written here differed from the server's, so the server writes it now
     bool listened = false;       // another plugin looks at every packet, so all go the usual way now
 };
