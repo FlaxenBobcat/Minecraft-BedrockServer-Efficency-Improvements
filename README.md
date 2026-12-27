@@ -93,7 +93,8 @@ Where the server thread's time goes at 200 bots with 0.3.0 (one profile, 78 ms p
 |---|---|
 | The game: blocks, mobs, movement of players, and what could not be told apart | 39% |
 | New entities and who sees them | 11% |
-| Sending terrain | 10% |
+| Sending terrain | 8% |
+| Sending the recipe list to players who join | 2% |
 | Player input | 6% |
 | Operating system | 6% |
 | Questions about players | 5% |
