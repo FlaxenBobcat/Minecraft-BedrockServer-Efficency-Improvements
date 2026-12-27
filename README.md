@@ -1,1 +1,87 @@
-# Minecraft-BedrockServer-Efficency-Improvements
+# Bedrock Threads
+
+An [Endstone](https://github.com/EndstoneMC/endstone) plugin for Bedrock Dedicated Server (BDS). With many players
+online, BDS spends most of each tick on one thread working out who gets which packet. This plugin replaces that part:
+
+- **Lookups:** a player or connection is found in a table instead of by walking the whole list for every send.
+- **Batching:** packets are collected during the tick and written to each player in one go.
+- **Threads:** when there is enough to do, worker threads work out which players see an entity and write the packets,
+  while the server's own thread carries on with the game.
+- **Locator bar:** Endstone compares every player with every other one, twice per tick. Worker threads now do it, once.
+  Positions on the bar can be up to one tick (50 ms) older than before.
+
+## What it does not do
+
+It does **not** make the game itself multi-threaded. Mobs, blocks, redstone and commands still run on one thread, as BDS
+is closed source and not built for anything else. It helps when *players near each other* are the load. It will not help
+a server that is slow because of mob farms or redstone.
+
+Most of the gain comes from the first two points, not from the threads (see below).
+
+## Requirements
+
+- BDS **1.26.71.1 for Linux** with Endstone **0.11.18**, and no other version: the plugin replaces functions inside the
+  server. It checks them first, and on any other build it logs `Not active` and changes nothing. **Each BDS update needs
+  a new version of the plugin.**
+- glibc 2.38 or later for the ready-made file (Ubuntu 24.04, Debian 13 or newer). On older systems, build it yourself.
+- If another plugin listens to `PacketSendEvent`, packets go the usual way and most of the gain is lost. `/threads` says so.
+
+## Install
+
+Install Endstone if you do not have it yet:
+
+    pip install endstone==0.11.18
+
+Copy [`endstone_bedrock_threads.so`](endstone_bedrock_threads.so) into the server's `plugins` folder and
+restart. The log should say `Active with N worker thread(s)`. Back up your world and try it on a copy of your server first.
+
+`plugins/bedrock_threads/config.toml` is made on the first start:
+
+| Setting | Default | |
+|---|---|---|
+| `threads` | `"auto"` | Worker threads. `"auto"` is one less than the cores, up to 8; `0` turns them off. |
+| `fast_lookup` | `true` | The lookup table |
+| `batching` | `true` | Collecting packets; the threads need this |
+
+`/threads` (operators) shows what it has done; `/threads on` and `/threads off` switch the worker threads.
+
+## Measurements
+
+Server and bots shared one 4-core machine, so these numbers vary between runs. Bots were mining and walking near spawn,
+except where noted. A tick has to take under 50 ms for 20 ticks per second (TPS).
+
+| Bots | Measured for | Without the plugin | With version 0.2.0 |
+|---|---|---|---|
+| 120 | 25–30 s | 1.5 and 2.6 TPS, 659 and 383 ms | 20.0 TPS, 31 ms |
+| 160 | 30 s | not measured | 16.1 TPS, 62 ms |
+
+With version 0.1.0 (not measured again): 80 bots 20.0 TPS, 20 ms (7.1 TPS, 129 ms without the plugin); 120 bots for 80 s
+16.7 TPS, 55 ms; 160 bots 16.1 and 14.8 TPS, 59 and 67 ms; 200 bots 5.3 TPS, with the machine full; 257 standing still
+16.8 TPS, 58 ms.
+
+So on this machine 0.2.0 reaches about the same tick rate as 0.1.0. It moves more work off the server's thread, but the
+bots need the same four cores. Whether it gets further on a server with cores to spare has not been tested.
+
+What single parts save of the server thread's CPU time, switched on and off every 3 s in the same session (120 bots,
+7 pairs, ± standard error; a tick took 30 to 37 ms of it):
+
+| Part | Saved per tick |
+|---|---|
+| Locator bar, all bots walking | 2.3 ± 0.4 ms |
+| Waiting for one connection instead of all, all bots walking | 1.3 ± 0.6 ms |
+
+Not tested: real players, and runs of more than a few minutes.
+
+If you do not need the locator bar, `/gamerule playerwaypoints off` saves its cost. It also stops the server from showing
+players where others are, which you may want on a factions or anarchy server anyway.
+
+## Build
+
+Needs clang 18 or later with libc++, CMake 3.25 and Ninja.
+
+    CC=clang CXX=clang++ cmake -B build -G Ninja
+    ninja -C build
+
+`-DBEDROCK_THREADS_VERIFY=ON` makes a slow test build that asks the server's own code who should get each entity packet
+and compares. `bench/` has the load test. It expects the bot's repository, a prepared server
+folder and Endstone at paths you can change with its options (`--repo`, `--base`, `--endstone`, `--out`).

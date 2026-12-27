@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.25)
+project(bedrock_threads CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if (NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif ()
+
+include(FetchContent)
+FetchContent_Declare(endstone GIT_REPOSITORY https://github.com/EndstoneMC/endstone.git GIT_TAG v0.11.18 GIT_SHALLOW TRUE SYSTEM)
+FetchContent_MakeAvailable(endstone)
+
+endstone_add_plugin(bedrock_threads src/plugin.cpp src/network.cpp src/patch.cpp)
+target_compile_options(bedrock_threads PRIVATE -Wall -Wextra)
+
+option(BEDROCK_THREADS_VERIFY "Test build: compare with the server's own answers (slow)" OFF)
+if (BEDROCK_THREADS_VERIFY)
+    target_compile_definitions(bedrock_threads PRIVATE BEDROCK_THREADS_VERIFY)
+endif ()
+option(BEDROCK_THREADS_COUNT "Test build: count what is sent" OFF)
+if (BEDROCK_THREADS_COUNT)
+    target_compile_definitions(bedrock_threads PRIVATE BEDROCK_THREADS_COUNT)
+endif ()
+option(BEDROCK_THREADS_SWITCH "Test build: /threads <number> turns parts on and off" OFF)
+if (BEDROCK_THREADS_SWITCH)
+    target_compile_definitions(bedrock_threads PRIVATE BEDROCK_THREADS_SWITCH)
+endif ()
