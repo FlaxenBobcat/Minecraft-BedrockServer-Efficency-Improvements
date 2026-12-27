@@ -52,6 +52,26 @@ inline constexpr Fn ListenerGeneric{0x907c500, 67, 0xbf1ef847c2c0e2ecULL};   // 
 inline constexpr Fn ListenerPass{0x93a8fe0, 6, 0x31b5d0af35a4361fULL};
 inline constexpr Fn ListenerPassSend{0x907c590, 6, 0x31b5d0af35a4361fULL};
 
+// What the server asks about each player: does it touch a box (then it is added to a list), is it near a chunk?
+inline constexpr Fn AddTouching{0xcbebe80, 351, 0xacc71a72e5e0b62cULL};
+inline constexpr Fn AnyoneNear{0xcbf14c0, 101, 0x27e41aa146b104f1ULL};
+inline constexpr Fn AnyoneNearChunk{0xcbf1530, 102, 0xbe16b57270630792ULL};
+// Who is told that an entity moved: adds a player to the list, asks whether it is time to tell it, and the rule for that
+inline constexpr Fn AddMoveRecipient{0x8718e90, 1917, 0x0dfea5e40d4ddf80ULL};
+inline constexpr Fn MayTellOfMove{0x8712a80, 1977, 0xcaea8fc3e3de98c8ULL};
+inline constexpr Fn MoveSettings{0x6c30900, 516, 0xccbcd5707c7ba9a7ULL};
+inline constexpr std::uintptr_t MoveSwitches = 0xfec5600;  // two; both are normally off
+inline constexpr std::uintptr_t MovesTold = 0xfec55e8, MovesAsked = 0xfec55f0, MovesHeldBack = 0xfec55f8;  // counted
+inline constexpr float MoveShare = 0.75F;
+// What AddMoveRecipient is given, and the entity's tracker
+inline constexpr std::size_t MoveList = 0x00, MoveDimension = 0x08, MoveToAll = 0x10, MoveTracker = 0x18,
+                             MoveRecipientSize = 0xc0, MoveRecipientInterval = 0xb8, TrackerFlags = 0x18,
+                             TrackerRide = 0x60, TrackerTold = 0x68;
+// Kinds of components, and the parts of one: the rule of how often to tell, as last worked out
+inline constexpr std::uint32_t DimensionKind = 0xaf993816, OnGroundKind = 0xc29078a0, MoveRuleKind = 0x62a584c8,
+                               RideKind = 0x2fce669;
+inline constexpr std::size_t MoveRuleSize = 0xd0, MoveRuleTick = 0x70, MoveRuleDistance = 0x78, MoveRuleInterval = 0x80,
+                             MoveRuleCounted = 0x88;
 inline constexpr Fn All[] = {GetServerPlayer, SendToMultiple,  SendInternal,    AllowOutgoing,
                              AllowOutgoingImpl, PacketSentStat, StatEntry,      SendEvent,
                              EventHandler,    ListenerGeneric, ListenerPass,    ListenerPassSend,
@@ -60,7 +80,8 @@ inline constexpr Fn All[] = {GetServerPlayer, SendToMultiple,  SendInternal,    
                              GlobalPacketSent, ShowEntities,   ShowEntity,      SendForPosition,
                              Send,            ForEachUser,     SeenEntry,       CanSeePositionThunk,
                              CanSeePosition,  CollectNear,     AddNear,         MoveDelta,
-                             ShowInChunks,    UpdateConnections};
+                             ShowInChunks,    UpdateConnections, AddTouching,  AnyoneNear,
+                             AnyoneNearChunk, AddMoveRecipient, MayTellOfMove, MoveSettings};
 
 // Endstone's own functions for the locator bar, by name. What they do is only known for the version these hashes are of.
 struct NamedFn {
@@ -92,6 +113,23 @@ inline constexpr NamedFn Locator[] = {
     {"_ZNK8endstone4core19WaypointTransmitter24PlayerLocationConnection24shouldSendPositionPacketEv", 263,
      0x17f36c3da5e2ef7aULL},
 };
+// Endstone's Dimension::forEachPlayer, what it keeps between calls, and the functions it uses
+inline constexpr NamedFn EachPlayer{"_ZNK9Dimension13forEachPlayerEN5brstd12function_refIFbR6PlayerES4_EE", 1426,
+                                    0xe8406d22cc1a0b5eULL};
+inline constexpr const char *ActivePlayers = "_ZN12_GLOBAL__N_114active_playersE";
+inline constexpr NamedFn PlayerOfEntity{"_ZN6Player16tryGetFromEntityER13EntityContextb", 168, 0xfa224af5f7aa8e98ULL};
+inline constexpr NamedFn DimensionOf{"_ZNK5Actor22getPersistentComponentI22DimensionTypeComponentEEN3gsl8not_nullIPKT_EEv",
+                                     203, 0x840fd2ec4ce4a499ULL};
+inline constexpr NamedFn EachPlayerAll[] = {
+    EachPlayer,
+    PlayerOfEntity,
+    DimensionOf,
+    {"_ZNK17WeakStorageEntityeqERKS_", 90, 0xbc3c63b7cc4d70aeULL},
+    {"_ZNK13EntityContext7isValidEv", 107, 0xe1027e23c4e92c55ULL},
+    {"_ZNK5Actor9isRemovedEv", 8, 0x4fc5c7f40cd4b70bULL},
+    {"_ZNK5Actor14getDimensionIdEv", 10, 0x509c963d5be2ed44ULL},
+    {"_ZNK9Dimension8getLevelEv", 8, 0x64781d4f77c2e5aeULL},
+};
 inline constexpr std::size_t PairSize = 0xd0, PairBar = 0x18, PairHasBar = 0xa0;  // WaypointTransmitter::Connection: one player on another one's bar
 
 // Virtual function tables of packets
@@ -108,7 +146,8 @@ inline constexpr std::uintptr_t GlobalCountersReady = 0xff952d0, GlobalPacketsSe
 // Bytes that a replaced function's first whole instructions take, where that is not exactly 14
 inline constexpr std::size_t SendForEntityPrologue = 15, SendForPositionPrologue = 18, UpdateVisiblePrologue = 17,
                              ShowEntitiesPrologue = 17, ShowEntityPrologue = 16, UpdateConnectionsPrologue = 17,
-                             TickPlayersPrologue = 17, CreateConnectionPrologue = 17, SendPlayerLocationPrologue = 16;
+                             TickPlayersPrologue = 17, CreateConnectionPrologue = 17, SendPlayerLocationPrologue = 16,
+                             EachPlayerPrologue = 17;
 
 template <typename T>
 T &at(const void *base, std::size_t offset)
@@ -155,8 +194,15 @@ inline constexpr std::size_t GlobalSent = 0x1c, GlobalBytes = 0x20, GlobalSentTo
 inline constexpr std::size_t DimensionLevel = 0xa0, DimensionForEachPlayer = 0x60, DimensionCanSee = 0x138,
                              DimensionCollectNear = 0x78, DimensionCanSeePosition = 0x130, DimensionReceivers = 0x3e8;
 inline constexpr std::size_t LevelGetPacketSender = 0xa48, SenderSendToMultiple = 0x40;
+// Where the server lists players who touch a box
+inline constexpr std::size_t BlocksTouching = 0x100;
+inline constexpr std::size_t DimensionGetId = 0x20, LevelGetActiveUsers = 0xa28, LevelGetTick = 0x288,
+                             ActorLevel = 0x1f0;
 // Actor
-inline constexpr std::size_t ActorEntity = 0x18;
+inline constexpr std::size_t ActorRegistry = 0x10, ActorEntity = 0x18, ActorPosition = 0x230, ActorBox = 0x238,
+                             ActorRemoved = 0x279;
+// The entity registry: which entities are valid; and its storage of one kind of component
+inline constexpr std::size_t RegistrySparse = 0xb0, RegistryAlive = 0xf0, StorageSparse = 0x08, StorageValues = 0x50;
 // Player: the area whose chunks it has
 inline constexpr std::size_t PlayerView = 0x7c8, ViewX = 0xd4, ViewZ = 0xdc, ViewRadius = 0xe0;
 inline constexpr int ViewMargin = 46;
@@ -164,5 +210,6 @@ inline constexpr int ViewMargin = 46;
 inline constexpr std::size_t PlayerCanSee = 0x6f0, PlayerSeen = 0xd98, PlayerSeenBuckets = 0xda0, PlayerSeenCount = 0xdb0;
 // Its entries
 inline constexpr std::size_t SeenFlag = 0x18, SeenState = 0x1c, SeenActor = 0x20;
+inline constexpr std::uint32_t SeenNew = 1, SeenStill = 2, SeenGone = 3;
 
 }  // namespace bds

@@ -126,7 +126,7 @@ private:
     bool active_ = false;
 };
 
-ENDSTONE_PLUGIN("bedrock_threads", "0.2.0", BedrockThreads)
+ENDSTONE_PLUGIN("bedrock_threads", "0.3.0", BedrockThreads)
 {
     description = "Makes sending packets to many players much cheaper, and spreads part of it over several threads";
     command("threads").description("Shows what Bedrock Threads has done, or turns its worker threads on or off").usages("/threads", "/threads (on|off)<state: ThreadsState>" THREADS_USAGE).permissions("bedrock_threads.command");

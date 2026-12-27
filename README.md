@@ -9,6 +9,10 @@ online, BDS spends most of each tick on one thread working out who gets which pa
   while the server's own thread carries on with the game.
 - **Locator bar:** Endstone compares every player with every other one, twice per tick. Worker threads now do it, once.
   Positions on the bar can be up to one tick (50 ms) older than before.
+- **Who sees what:** worker threads go through everything each player sees before the server does. It then only looks at
+  the players for whom something has to appear or disappear.
+- **Questions about players:** "who is near this block?", "who has to know that this mob moved?" and the like are asked
+  hundreds of times per tick. The server needs the answer at once, so they stay on its thread, but are answered faster.
 
 ## What it does not do
 
@@ -50,6 +54,38 @@ restart. The log should say `Active with N worker thread(s)`. Back up your world
 Server and bots shared one 4-core machine, so these numbers vary between runs. Bots were mining and walking near spawn,
 except where noted. A tick has to take under 50 ms for 20 ticks per second (TPS).
 
+Version 0.3.0 with and without what is new since 0.2.0, switched every 4 s in the same session (120 bots, 6 pairs each,
+± standard error): it saves **3.8 ± 1.2 and 4.4 ± 1.1 ms** of the server thread's CPU time per tick, about a tenth (35.8 instead
+of 39.5 ms and 32.3 instead of 36.8 ms).
+
+200 bots, three runs of 25 s each, in turn:
+
+| | TPS | CPU time of the server thread per tick |
+|---|---|---|
+| 0.2.0 | 8.6, 4.8, 5.9 | 75, 130, 104 ms |
+| 0.3.0 | 8.2, 7.0, 6.3 | 72, 83, 95 ms |
+
+Runs differ too much to say that 0.3.0 is faster there. **200 busy players are too many for this machine:** its four cores are
+full, and in an earlier test the server's main thread spent over a third of the time waiting for a free one. Give the server
+fast cores that nothing else uses.
+
+Where the server thread's time goes at 200 bots with 0.3.0 (one profile, 78 ms per tick, rounded):
+
+| | Share |
+|---|---|
+| The game: blocks, mobs, movement of players, and what could not be told apart | 39% |
+| New entities and who sees them | 11% |
+| Sending terrain | 10% |
+| Player input | 6% |
+| Operating system | 6% |
+| Questions about players | 5% |
+| Movement of mobs | 5% |
+| Block events | 4% |
+| Other packets | 4% |
+| Locator bar | 5% |
+
+Earlier versions:
+
 | Bots | Measured for | Without the plugin | With version 0.2.0 |
 |---|---|---|---|
 | 120 | 25–30 s | 1.5 and 2.6 TPS, 659 and 383 ms | 20.0 TPS, 31 ms |
@@ -59,7 +95,7 @@ With version 0.1.0 (not measured again): 80 bots 20.0 TPS, 20 ms (7.1 TPS, 129 m
 16.7 TPS, 55 ms; 160 bots 16.1 and 14.8 TPS, 59 and 67 ms; 200 bots 5.3 TPS, with the machine full; 257 standing still
 16.8 TPS, 58 ms.
 
-So on this machine 0.2.0 reaches about the same tick rate as 0.1.0. It moves more work off the server's thread, but the
+On this machine 0.2.0 reached about the same tick rate as 0.1.0: it moves more work off the server's thread, but the
 bots need the same four cores. Whether it gets further on a server with cores to spare has not been tested.
 
 What single parts save of the server thread's CPU time, switched on and off every 3 s in the same session (120 bots,

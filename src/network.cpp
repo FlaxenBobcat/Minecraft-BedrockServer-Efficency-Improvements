@@ -4,9 +4,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -47,6 +49,11 @@ struct SeenEntryResult {
 };
 using SeenEntryFn = SeenEntryResult (*)(void *map, const std::int64_t *id, const void *, void *id_tuple, void *tuple);
 using ChangeVisibleFn = void *(*)(void *player, void *, void *, void *);
+struct MayTell {
+    std::uint64_t interval;
+    bool now;
+};
+using MayTellOfMoveFn = MayTell (*)(void *tracker, void *player);
 using AddRecipientFn = bool (*)(void *closure, void *player);
 using TickPlayersFn = void (*)(void *manager);
 using UpdateWaypointFn = void (*)(void *manager, void *waypoint);
@@ -56,6 +63,9 @@ using UpdatePlaceFn = bool (*)(void *waypoint, const void *player);
 using LocatorTickFn = void (*)(void *manager, void *player, bool enabled);
 using UpdatePairFn = void (*)(void *pair);
 using UniqueIdFn = std::int64_t *(*)(void *actor);
+using EachPlayerFn = void (*)(const void *dimension, bool (*f)(void *, void *), void *object);
+using PlayerOfEntityFn = void *(*)(void *entity, bool even_if_removed);
+using DimensionOfFn = const int *(*)(const void *actor);
 using IsEventRegisteredFn = bool (*)(const void *plugins, std::string_view event);
 
 constexpr int kCompressible = 0;
@@ -148,6 +158,7 @@ struct Timer {
     ~Timer() { sum += std::chrono::nanoseconds(std::chrono::steady_clock::now() - from).count(); }
 };
 std::unordered_map<std::string, std::uint64_t> times;
+std::map<std::pair<int, std::uintptr_t>, std::pair<std::uint64_t, std::uint64_t>> askers;
 #define TIMED(name) Timer timer_##name{times[std::to_string(parts) + " " #name]}
 #else
 #define TIMED(name)
@@ -256,6 +267,37 @@ struct Looking {
 // all, and again in each player's own tick, for that player. Here the start of the next tick does it instead, once for
 // each pair. Pairs do not depend on each other, so the workers do them. What that leads to outside of the pair is noted,
 // and done by the server thread.
+// Endstone's list of the players who are online, one entry for each of the server's own weak references
+struct User {
+    void *registry, *registry_control;
+    std::uint32_t entity;
+};
+struct ActivePlayer {
+    User user;
+    void *context, *registry;
+    std::uint32_t entity;
+    alignas(8) bool present;
+    char *player;
+};
+static_assert(sizeof(User) == 0x18 && sizeof(ActivePlayer) == 0x40 && offsetof(ActivePlayer, present) == 0x30);
+template <typename T>
+struct Range {
+    T *first, *last;
+};
+
+// The same list, with only what is needed to go through it quickly
+struct Told {
+    char *player;
+    bool ready;  // the entries are as UpdateVisible leaves them, but for those below
+    void *first = nullptr, *last = nullptr;  // entries to add or remove, taken out of the map
+    std::size_t count = 0;
+};
+struct Online {
+    std::vector<std::uint32_t> users;  // everyone's entity
+    const void *control = nullptr;     // what all of their references share
+    std::vector<char *> players;       // those who are there; all of them are ServerPlayers, which tell when they go
+};
+
 struct Location {  // to be sent: where a player is, or that it is hidden
     const void *viewer, *waypoint;
     alignas(4) std::array<char, 16> position;  // std::optional<Vec3>
@@ -289,6 +331,15 @@ struct State {
     patch::Hook send_for_position, send, for_each_user, seen_entry;
     patch::Hook send_for_entity, update_visible, show_entities, show_entity, clear_visible, reset_visible;
     patch::Hook update_connections;
+    patch::Hook each_player;
+    Online online;
+    std::vector<Told> told;     // looked at by the workers before everyone is told about new entities
+    std::size_t told_next = 0;  // whose turn it is, most likely
+    void *hidden = nullptr;     // the player whose list is hidden from UpdateVisible right now
+    const Range<ActivePlayer> *active_players = nullptr;
+    PlayerOfEntityFn player_of_entity = nullptr;
+    DimensionOfFn dimension_of = nullptr;
+    const void *registry = nullptr, *dimension_ids = nullptr;  // a registry, and its storage of actors' dimensions
     patch::Hook tick_players, update_waypoint, create_connection, send_player_location, update_place;
 #ifdef BEDROCK_THREADS_COUNT
     patch::Hook locator_tick;
@@ -298,6 +349,9 @@ struct State {
     UpdatePairFn update_bar = nullptr, update_location = nullptr;
 #endif
     patch::SlotHook send_packet, update, flush, get_status, receive, destroy_player, delete_player;
+#ifdef BEDROCK_THREADS_VERIFY
+    patch::SlotHook player_can_see;
+#endif
     SendPacketFn original_send_packet = nullptr;
 
     Table connections, users;
@@ -1144,7 +1198,38 @@ struct SeenMap {
     std::uint64_t bucket_count;
     Node *first;
     std::uint64_t size;
+    float most;  // entries per bucket
 
+    // Stands for what comes before the first entry
+    [[nodiscard]] Node *head() { return reinterpret_cast<Node *>(&first); }
+    // Takes out the entry after `before`, as the server does
+    void take(Node *before, Node *n)
+    {
+        const auto mine = place(n->hash);
+        auto *next = n->next;
+        if ((before == head() || place(before->hash) != mine) && (!next || place(next->hash) != mine)) {
+            buckets[mine] = nullptr;
+        }
+        if (next && place(next->hash) != mine) {
+            buckets[place(next->hash)] = before;
+        }
+        before->next = std::exchange(n->next, nullptr);
+        --size;
+    }
+    void put(Node *n)
+    {
+        auto *&before = buckets[place(n->hash)];
+        ++size;
+        if (before) {
+            n->next = std::exchange(before->next, n);
+            return;
+        }
+        n->next = std::exchange(first, n);
+        before = head();
+        if (n->next) {
+            buckets[place(n->next->hash)] = n;
+        }
+    }
     [[nodiscard]] std::uint64_t place(std::uint64_t hash) const
     {
         return (bucket_count & (bucket_count - 1)) == 0 ? hash & (bucket_count - 1)
@@ -1176,7 +1261,7 @@ struct SeenMap {
     }
 };
 static_assert(bds::PlayerSeenBuckets == bds::PlayerSeen + offsetof(SeenMap, bucket_count) &&
-              bds::PlayerSeenCount == bds::PlayerSeen + offsetof(SeenMap, size));
+              bds::PlayerSeenCount == bds::PlayerSeen + offsetof(SeenMap, size) && offsetof(SeenMap, most) == 0x20);
 
 // Player's own check, for an entity that may be gone by now
 [[nodiscard]] bool sees(const Viewer &viewer, const Entity &entity)
@@ -1363,6 +1448,26 @@ void resolve()
 }
 
 // Is there anyone to broadcast to in this dimension, and nobody on a split screen? Asked once a round.
+#ifdef BEDROCK_THREADS_VERIFY
+// Nobody may ask what a player sees while its list is hidden
+bool playerCanSee(void *player, void *actor)
+{
+    if (onServerThread()) {
+        ++verify.kinds[player == g->hidden ? "WRONG look ahead, asked" : "ok asked what a player sees"];
+    }
+    return g->player_can_see.original<bool (*)(void *, void *)>()(player, actor);
+}
+#endif
+
+[[nodiscard]] std::uintptr_t playerCanSeeAddress()
+{
+#ifdef BEDROCK_THREADS_VERIFY
+    return reinterpret_cast<std::uintptr_t>(&playerCanSee);
+#else
+    return g->base + bds::CanSee.rva;
+#endif
+}
+
 [[nodiscard]] bool canBroadcast(void *dimension)
 {
     auto &s = *g;
@@ -1377,7 +1482,7 @@ void resolve()
         forEachPlayer(dimension, [&](char *player, const char *recipient) {
             ++count;
             can = can && at<std::uint8_t>(recipient, bds::RecipientSubId) == 0 && keyOf(recipient) &&
-                  at<std::uintptr_t>(at<void *>(player, 0), bds::PlayerCanSee) == s.base + bds::CanSee.rva;
+                  at<std::uintptr_t>(at<void *>(player, 0), bds::PlayerCanSee) == playerCanSeeAddress();
             std::memcpy(s.recipient.data(), recipient, s.recipient.size());
         });
     }
@@ -1457,6 +1562,149 @@ void sendForEntity(void *dimension, void *actor, void *packet, void *except)
     ++s.totals.packets;
 }
 
+// ---- Going through the players in a dimension ----
+
+// An entity's place in a sparse set, or -1 if it is not there
+[[nodiscard]] std::uint32_t placeOf(const void *set, std::size_t sparse, std::uint32_t entity)
+{
+    constexpr std::uint32_t mask = 0x3ffff;
+    const auto &pages = at<Range<std::uint32_t *>>(set, sparse);
+    const auto page = (entity & mask) >> 11;
+    if (page >= static_cast<std::size_t>(pages.last - pages.first) || !pages.first[page]) {
+        return UINT32_MAX;
+    }
+    const auto found = pages.first[page][entity & 0x7ff];
+    return ((entity & ~mask) ^ found) < mask ? found & mask : UINT32_MAX;
+}
+
+// A registry's storage of one kind of component, or null. It keeps these for good.
+[[nodiscard]] const void *storageOf(const void *registry, std::uint32_t kind)
+{
+    const auto &buckets = at<Range<std::size_t>>(registry, 0x38);
+    const auto *nodes = at<const char *>(registry, 0x50);
+    if (buckets.first == buckets.last) {
+        return nullptr;
+    }
+    for (auto i = buckets.first[(buckets.last - buckets.first - 1) & kind]; i != SIZE_MAX;) {
+        const auto *node = nodes + i * 0x20;
+        if (at<std::uint32_t>(node, 8) == kind) {
+            return at<const void *>(node, 0x10);
+        }
+        i = at<std::size_t>(node, 0);
+    }
+    return nullptr;
+}
+
+// An entity's component, or null
+[[nodiscard]] const char *componentOf(const void *storage, std::uint32_t entity, std::size_t size)
+{
+    const auto place = storage ? placeOf(storage, bds::StorageSparse, entity) : UINT32_MAX;
+    return place != UINT32_MAX ? at<const char *const *>(storage, bds::StorageValues)[place >> 7] + (place & 0x7f) * size
+                               : nullptr;
+}
+
+[[nodiscard]] int dimensionOf(const char *player)
+{
+    auto &s = *g;
+    const auto *registry = at<const void *>(player, bds::ActorRegistry);
+    if (registry != s.registry) {
+        s.dimension_ids = storageOf(registry, bds::DimensionKind);
+        s.registry = s.dimension_ids ? registry : nullptr;
+    }
+    const auto *id = componentOf(s.dimension_ids, at<std::uint32_t>(player, bds::ActorEntity), sizeof(int));
+    return id && s.registry ? at<int>(id, 0) : *s.dimension_of(player);
+}
+
+// Calls f for every player who is online, not removed and in this dimension, as Endstone does. Most of the time goes into
+// waiting for memory, so `mayMatter` can say early that f would do nothing for a player. With `Before` it is asked before
+// anything else, and may then only look at what belongs to the player itself: components may be gone already.
+template <bool Before = false, typename F, typename M>
+void walkPlayers(int dimension, F &&f, M &&mayMatter)
+{
+    const auto &players = g->online.players;
+    for (std::size_t i = 0; i < players.size(); ++i) {
+        auto *player = players[i];
+        // Ask for the memory of those who come next in advance: first the player, then what it points to
+        if (i + 12 < players.size()) {
+            const auto *next = players[i + 12];
+            __builtin_prefetch(next + (Before ? bds::PlayerView : bds::ActorRegistry));
+            if (!Before) {
+                __builtin_prefetch(next + bds::ActorPosition);
+                __builtin_prefetch(next + bds::ActorRemoved);
+            }
+        }
+        if (i + 6 < players.size()) {
+            const auto *next = players[i + 6];
+            if (Before) {
+                __builtin_prefetch(at<const char *>(next, bds::PlayerView) + bds::ViewX);
+            }
+            else {
+                __builtin_prefetch(at<const char *>(next, bds::ActorPosition));
+                __builtin_prefetch(at<const char *>(next, bds::ActorBox));
+            }
+        }
+        if (Before && !mayMatter(player)) {
+            continue;
+        }
+        const auto *registry = at<const void *>(player, bds::ActorRegistry);
+        if (placeOf(registry, bds::RegistrySparse, at<std::uint32_t>(player, bds::ActorEntity)) <
+                at<std::size_t>(registry, bds::RegistryAlive) &&
+            (Before || mayMatter(player)) && !at<bool>(player, bds::ActorRemoved) && dimensionOf(player) == dimension && !f(player)) {
+            break;
+        }
+    }
+}
+
+// Lists who is online, after Endstone has done so
+void listOnline()
+{
+    auto &s = *g;
+    auto &o = s.online;
+    o.users.clear();
+    o.players.clear();
+    const auto active = *s.active_players;
+    if (active.first == active.last) {
+        return;
+    }
+    o.control = active.first->user.registry_control;
+    for (const auto *a = active.first; a != active.last; ++a) {
+        const bool there = a->present && placeOf(a->registry, bds::RegistrySparse, a->entity) <
+                                             at<std::size_t>(a->registry, bds::RegistryAlive);
+        if (a->user.registry_control != o.control ||
+            (there && (!a->player || at<std::uintptr_t>(a->player, 0) != s.base + bds::ServerPlayerTable ||
+                       at<const void *>(a->player, bds::ActorRegistry) != a->registry ||
+                       at<std::uint32_t>(a->player, bds::ActorEntity) != a->entity))) {
+            // Something this does not know: leave it all to Endstone
+            o.users.clear();
+            o.players.clear();
+            return;
+        }
+        o.users.push_back(a->user.entity);
+        if (there) {
+            o.players.push_back(a->player);
+        }
+    }
+}
+
+// Is that list still right?
+[[nodiscard]] bool onlineIsKnown(const void *dimension)
+{
+    const auto &o = g->online;
+    const auto users =
+        *bds::vcall<const Range<const User> *>(at<void *>(dimension, bds::DimensionLevel), bds::LevelGetActiveUsers);
+    const auto count = static_cast<std::size_t>(users.last - users.first);
+    if (count != o.users.size() || count == 0) {
+        return false;
+    }
+    std::uint64_t different = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto &user = users.first[i];
+        different |= (user.entity ^ o.users[i]) | (reinterpret_cast<std::uintptr_t>(user.registry_control) ^
+                                                   reinterpret_cast<std::uintptr_t>(o.control));
+    }
+    return different == 0;
+}
+
 // ---- Packets for all who are near a block ----
 
 // What is known about a player's connection; `expected` is where it is likely to be in the list
@@ -1505,29 +1753,51 @@ void sendForPosition(void *dimension, const void *position, void *packet, const 
 #endif
     } context{dimension, network, except, at<int>(position, 0), at<int>(position, 8)};
     s.near.clear();
-    const auto each = [](void *c, void *player) -> bool {
-        auto &context = *static_cast<Context *>(c);
-        const auto place = context.place++;
+    static constexpr auto isNear = [](const Context &context, const char *player) {
         const auto *view = at<const char *>(player, bds::PlayerView);
         if (player == context.except || !view) {
-            return true;
+            return false;
         }
         // As the server does it, down to what happens when numbers get too large
         const auto x = static_cast<std::uint32_t>(context.x) - at<std::uint32_t>(view, bds::ViewX);
         const auto z = static_cast<std::uint32_t>(context.z) - at<std::uint32_t>(view, bds::ViewZ);
         const auto radius = at<std::uint32_t>(view, bds::ViewRadius) + bds::ViewMargin;
-        if (x * x + z * z < radius * radius) {
-            const auto &n = neighbour(context.dimension, context.network, static_cast<char *>(player), place);
-#ifdef BEDROCK_THREADS_VERIFY
-            context.keys.push_back(n.key);
-#endif
-            if (n.pending) {
-                g->near.push_back(n.pending);
-            }
-        }
-        return true;
+        return x * x + z * z < radius * radius;
     };
-    bds::vcall<void>(dimension, bds::DimensionForEachPlayer, +each, static_cast<void *>(&context));
+    static constexpr auto add = [](Context &context, char *player) {
+        const auto &n = neighbour(context.dimension, context.network, player, context.place);
+#ifdef BEDROCK_THREADS_VERIFY
+        context.keys.push_back(n.key);
+#endif
+        if (n.pending) {
+            g->near.push_back(n.pending);
+        }
+    };
+    if (PART(2048) && onlineIsKnown(dimension)) {
+        // Whether a player is near is the quickest to find out, so that comes before whether it is really there
+        context.place = SIZE_MAX;
+        walkPlayers<true>(
+            bds::vcall<int>(dimension, bds::DimensionGetId),
+            [&](char *player) {
+                add(context, player);
+                return true;
+            },
+            [&](const char *player) {
+                ++context.place;
+                return isNear(context, player);
+            });
+    }
+    else {
+        const auto each = [](void *c, void *player) -> bool {
+            auto &context = *static_cast<Context *>(c);
+            if (isNear(context, static_cast<const char *>(player))) {
+                add(context, static_cast<char *>(player));
+            }
+            ++context.place;
+            return true;
+        };
+        bds::vcall<void>(dimension, bds::DimensionForEachPlayer, +each, static_cast<void *>(&context));
+    }
 #ifdef BEDROCK_THREADS_VERIFY
     auto *list = &at<const char *>(dimension, bds::DimensionReceivers);
     list[1] = list[0];
@@ -1687,6 +1957,163 @@ void send(void *network, const void *id, void *packet, std::uint8_t sub_id)
     (move ? sendMove : sendItem)(network, id, packet, sub_id);
 }
 
+// Telling players about new entities and about those that are gone goes through everything each of them sees, mostly to
+// find that nothing has changed. The workers do that beforehand, and leave the entries as UpdateVisible would.
+void lookAhead()
+{
+    auto &s = *g;
+    s.told.clear();
+    s.told_next = 0;
+    std::uint64_t entries = 0;
+    for (const auto *player : s.online.players) {
+        entries += at<std::uint64_t>(player, bds::PlayerSeenCount);
+    }
+    if (!PART(1024) || !s.use_workers || entries < kParallelLooks) {
+        return;
+    }
+    TIMED(look_ahead);
+    resolve();
+    for (auto *player : s.online.players) {
+        s.told.push_back({player, false});
+    }
+    forEach(s.told.size(), true, [&s](std::size_t i) {
+        auto &told = s.told[i];
+        auto &map = at<SeenMap>(told.player, bds::PlayerSeen);
+        if (map.bucket_count == 0 || map.most != 1.0F) {
+            return;
+        }
+        auto *before = map.head();
+        while (auto *n = before->next) {
+            auto &state = at<std::uint32_t>(n, bds::SeenState);
+            if (state == bds::SeenNew || state == bds::SeenGone) {
+                map.take(before, n);
+                (told.last ? static_cast<SeenMap::Node *>(told.last)->next : reinterpret_cast<SeenMap::Node *&>(told.first)) = n;
+                told.last = n;
+                ++told.count;
+                continue;
+            }
+            if (state == bds::SeenStill) {
+                state = bds::SeenGone;  // unless it is seen again until the next time
+            }
+            at<void *>(n, bds::SeenActor) = nullptr;
+            before = n;
+        }
+        told.ready = true;
+    });
+}
+
+// Puts entries back that were taken out
+void putBack(SeenMap &map, SeenMap::Node *list)
+{
+    while (list) {
+        auto *n = std::exchange(list, list->next);
+        if (auto *known = map.find(n->id, n->hash)) {
+            // Added again in the meantime, which is not known to happen. The spare one is left alone, as it is the server's.
+            std::memcpy(reinterpret_cast<char *>(known) + bds::SeenFlag, reinterpret_cast<char *>(n) + bds::SeenFlag,
+                        bds::SeenActor + sizeof(void *) - bds::SeenFlag);
+#ifdef BEDROCK_THREADS_VERIFY
+            ++verify.kinds["WRONG look ahead, twice"];
+#endif
+            continue;
+        }
+        map.put(n);
+    }
+}
+
+// For a player who was not told after all, or for whom something changes before that
+void undoLookAhead(Told &told)
+{
+    if (!told.ready) {
+        return;
+    }
+    told.ready = false;
+    auto &map = at<SeenMap>(told.player, bds::PlayerSeen);
+    for (auto *n = map.first; n; n = n->next) {
+        if (auto &state = at<std::uint32_t>(n, bds::SeenState); state == bds::SeenGone) {
+            state = bds::SeenStill;
+        }
+    }
+    putBack(map, static_cast<SeenMap::Node *>(told.first));
+#ifdef BEDROCK_THREADS_VERIFY
+    ++verify.kinds["ok look ahead, undone"];
+#endif
+}
+
+#ifdef BEDROCK_THREADS_VERIFY
+// Is every entry where a search finds it, and is the number of them right?
+void checkMap(const SeenMap &map, bool all_done)
+{
+    std::size_t count = 0;
+    for (const auto *n = map.first; n; n = n->next) {
+        ++count;
+        const auto state = at<std::uint32_t>(n, bds::SeenState);
+        ++verify.kinds[map.find(n->id, n->hash) != n ? "WRONG look ahead, not found"
+                       : !all_done || ((state == bds::SeenGone || state == 0) && !at<void *>(n, bds::SeenActor))
+                           ? "ok look ahead, entries" : "WRONG look ahead, entries"];
+    }
+    ++verify.kinds[count == map.size ? "ok look ahead, size" : "WRONG look ahead, size"];
+}
+#endif
+
+[[nodiscard]] Told *toldOf(const void *player)
+{
+    auto &s = *g;
+    for (std::size_t i = 0; i < s.told.size(); ++i) {
+        auto &told = s.told[(s.told_next + i) % s.told.size()];
+        if (told.player == player) {
+            s.told_next = (s.told_next + i + 1) % s.told.size();
+            return &told;
+        }
+    }
+    return nullptr;
+}
+
+void *updateVisible(void *player, void *b, void *c, void *d)
+{
+    auto &s = *g;
+    const auto original = s.update_visible.original<ChangeVisibleFn>();
+    if (!onServerThread()) {
+        return original(player, b, c, d);
+    }
+    resolve();
+    auto *told = toldOf(player);
+    if (!told || !told->ready || s.hidden) {
+        return original(player, b, c, d);
+    }
+#ifdef BEDROCK_THREADS_VERIFY
+    if (s.round % 2 == 0) {
+        // Do the entries look the same if the server goes through them?
+        undoLookAhead(*told);
+        checkMap(at<SeenMap>(player, bds::PlayerSeen), false);
+        auto *result = original(player, b, c, d);
+        checkMap(at<SeenMap>(player, bds::PlayerSeen), true);
+        return result;
+    }
+#endif
+    told->ready = false;
+    // It gets to see only what is to be added or removed: a small map of its own, that never has to grow
+    auto &map = at<SeenMap>(player, bds::PlayerSeen);
+    const auto whole = map;
+    SeenMap::Node *bucket = told->first ? map.head() : nullptr;
+    map = {&bucket, 1, static_cast<SeenMap::Node *>(told->first), told->count, 1e18F};
+    if (told->last) {
+        static_cast<SeenMap::Node *>(told->last)->next = nullptr;
+    }
+    s.hidden = player;
+    auto *result = original(player, b, c, d);
+    s.hidden = nullptr;
+    auto *left = map.first;
+    map = whole;
+#ifdef BEDROCK_THREADS_VERIFY
+    ++verify.kinds[told->count ? "ok look ahead, some" : "ok look ahead, none"];
+#endif
+    putBack(map, left);
+#ifdef BEDROCK_THREADS_VERIFY
+    checkMap(map, true);
+#endif
+    return result;
+}
+
 void forEachUser(const void *users, const void *function)
 {
     auto &s = *g;
@@ -1696,11 +2123,17 @@ void forEachUser(const void *users, const void *function)
     if (telling) {
         s.items.clear();
         s.telling = true;
+        TIMED(tell_about_entities);
+        lookAhead();
+        s.for_each_user.original<ForEachUserFn>()(users, function);
+        for (auto &told : s.told) {
+            undoLookAhead(told);
+        }
+        s.told.clear();
+        s.telling = false;
+        return;
     }
     s.for_each_user.original<ForEachUserFn>()(users, function);
-    if (telling) {
-        s.telling = false;
-    }
 }
 
 // ---- Noting down what players see ----
@@ -1825,6 +2258,9 @@ void *showEntities(void *player, void *b, void *c, void *d)
         return original(player, b, c, d);
     }
     resolve();
+    for (auto &told : s.told) {
+        undoLookAhead(told);
+    }
     if (l.active || !PART(8)) {
         return original(player, b, c, d);
     }
@@ -1900,6 +2336,14 @@ void *changeVisible(void *player, void *b, void *c, void *d)
 {
     if (onServerThread()) {
         resolve();
+        if (auto *told = toldOf(player)) {
+            undoLookAhead(*told);
+        }
+#ifdef BEDROCK_THREADS_VERIFY
+        if (player == g->hidden) {
+            ++verify.kinds["WRONG look ahead, changed"];
+        }
+#endif
     }
     return (g.get()->*Which).template original<ChangeVisibleFn>()(player, b, c, d);
 }
@@ -1910,8 +2354,276 @@ void destroyPlayer(void *player)
 {
     if (onServerThread()) {
         settle();
+        g->online = {};
+        if (auto *told = toldOf(player)) {
+            undoLookAhead(*told);
+            *told = {};
+        }
     }
     (g.get()->*Which).template original<DestroyFn>()(player);
+}
+
+// ---- What the server asks about the players in a dimension ----
+
+// Which chunk a player is in, or nothing if it is too far out to be sure
+[[nodiscard]] std::optional<std::array<int, 2>> chunkOf(const char *player)
+{
+    const auto *position = at<const float *>(player, bds::ActorPosition);
+    const auto floor = [](float v) {
+        const auto whole = static_cast<int>(v);
+        return whole - (static_cast<float>(whole) > v);
+    };
+    const auto x = position[0], z = position[2];
+    if (!(std::abs(x) < 1e9F) || !(std::abs(z) < 1e9F)) {
+        return std::nullopt;
+    }
+    return std::array{floor(x) >> 4, floor(z) >> 4};
+}
+
+// Lists who is told now that an entity moved. The further away, the less often: the rule for that is the same for all
+// players, but the server copies it, with all that belongs to it, for each of them. False if this has to go the usual way.
+[[nodiscard]] bool listMoveRecipients(int dimension, AddRecipientFn add, void *object)
+{
+    auto &s = *g;
+    const auto value = [&](std::uintptr_t rva) -> std::uint64_t & { return *reinterpret_cast<std::uint64_t *>(s.base + rva); };
+    auto *tracker = at<char *>(object, bds::MoveTracker);
+    auto *actor = at<char *>(tracker, 0);
+    auto &to_all = at<bool>(object, bds::MoveToAll);
+    if (static_cast<std::uint16_t>(value(bds::MoveSwitches)) != 0 || to_all || s.online.players.empty() ||
+        at<std::uintptr_t>(at<void *>(at<void *>(object, bds::MoveDimension), 0), bds::DimensionCanSee) !=
+            s.base + bds::CanSeeThunk.rva) {
+        return false;
+    }
+    const auto *registry = at<const void *>(actor, bds::ActorRegistry);
+    const auto entity = at<std::uint32_t>(actor, bds::ActorEntity);
+    const auto *rule = componentOf(storageOf(registry, bds::MoveRuleKind), entity, bds::MoveRuleSize);
+    const auto tick = *bds::vcall<const std::uint64_t *>(at<void *>(actor, bds::ActorLevel), bds::LevelGetTick);
+    float distance = 0;
+    std::uint64_t interval = 0;
+    bool counted = false;
+    if (rule) {
+        const auto *ride = componentOf(storageOf(registry, bds::RideKind), entity, sizeof(int));
+        if (!ride) {
+            return false;
+        }
+        if (at<std::uint64_t>(rule, bds::MoveRuleTick) != tick) {
+            // The server works the rule out when first asked in a tick
+            reinterpret_cast<MayTellOfMoveFn>(s.base + bds::MayTellOfMove.rva)(tracker, s.online.players.front());
+            --value(bds::MovesAsked);
+            if (at<std::uint64_t>(rule, bds::MoveRuleTick) != tick) {
+                return false;
+            }
+        }
+        counted = at<bool>(rule, bds::MoveRuleCounted);
+        const auto *grounded = storageOf(registry, bds::OnGroundKind);
+        const bool on_ground = grounded && placeOf(grounded, bds::StorageSparse, entity) != UINT32_MAX;
+        // Whoever starts to fall, lands, mounts or dismounts is shown at once
+        if ((at<std::uint8_t>(tracker, bds::TrackerFlags) & 1) == on_ground && at<int>(ride, 0) == at<int>(tracker, bds::TrackerRide)) {
+            distance = at<float>(rule, bds::MoveRuleDistance);
+            interval = at<std::uint64_t>(rule, bds::MoveRuleInterval);
+        }
+    }
+    const auto most = 0.0F > distance ? 0.0F : distance;
+    const auto share = static_cast<float>(interval) * bds::MoveShare;
+    const auto &told = at<SeenMap>(tracker, bds::TrackerTold);
+    const auto &list = *at<Range<char> *>(object, bds::MoveList);
+    const auto id = idOf(actor);
+    const auto hash = hashOf(id);
+    const auto *from = at<const float *>(actor, bds::ActorPosition);
+    walkPlayers(
+        dimension,
+        [&](char *player) {
+            const auto player_id = idOf(player);
+            if (player_id != id && !at<SeenMap>(player, bds::PlayerSeen).find(id, hash)) {
+                return true;
+            }
+            ++value(bds::MovesAsked);
+            std::uint64_t wait = 0;
+            if (interval != 0) {
+                const auto *to = at<const float *>(player, bds::ActorPosition);
+                const auto x = from[0] - to[0], y = from[1] - to[1], z = from[2] - to[2];
+                const auto away = std::sqrt(z * z + (x * x + y * y));
+                const auto part = share * (most >= away ? away / most : 1.0F);
+                wait = part >= 0 ? static_cast<std::uint64_t>(part) : 0;
+            }
+            const auto *last = told.find(player_id, hashOf(player_id));
+            if (tick < (last ? at<std::uint64_t>(last, sizeof(SeenMap::Node)) : 0) + wait) {
+                value(bds::MovesHeldBack) += counted;
+                return true;
+            }
+            ++value(bds::MovesTold);
+            // The server adds the player without asking again
+            const auto *end = list.last;
+            to_all = true;
+            add(object, player);
+            to_all = false;
+            if (list.last != end) {
+                at<std::uint64_t>(list.last - bds::MoveRecipientSize, bds::MoveRecipientInterval) = wait;
+            }
+            return true;
+        },
+        [](const char *) { return true; });
+    return true;
+}
+
+void askPlayers(int dimension, bool (*f)(void *, void *), void *object)
+{
+    const auto ask = [=](char *player) { return f(object, player); };
+    const auto kind = reinterpret_cast<std::uintptr_t>(f) - g->base;
+    if (kind == bds::AddTouching.rva) {
+        const auto *box = at<const float *>(object, 0x10);
+        std::array<float, 3> low, high;
+        for (std::size_t i = 0; i < 3; ++i) {
+            low[i] = box[i + 3] < box[i] ? box[i + 3] : box[i];
+            high[i] = box[i + 3] > box[i] ? box[i + 3] : box[i];
+        }
+        walkPlayers(dimension, ask, [&](const char *player) {
+            const auto *mine = at<const float *>(player, bds::ActorBox);
+            return !(mine[0] >= high[0] || low[0] >= mine[3] || mine[1] >= high[1] || low[1] >= mine[4] ||
+                     mine[2] >= high[2] || low[2] >= mine[5]);
+        });
+    }
+    else if (kind == bds::AnyoneNear.rva || kind == bds::AnyoneNearChunk.rva) {
+        const auto *chunk = at<const std::uint32_t *>(object, 0);
+        const auto distance = *at<const std::uint32_t *>(object, kind == bds::AnyoneNear.rva ? 0x10 : 0x08);
+        walkPlayers(dimension, ask, [&](const char *player) {
+            const auto where = chunkOf(player);
+            if (!where) {
+                return true;
+            }
+            const auto x = chunk[0] - static_cast<std::uint32_t>((*where)[0]);
+            const auto z = chunk[1] - static_cast<std::uint32_t>((*where)[1]);
+            return x * x + z * z <= distance;
+        });
+    }
+    else if (kind != bds::AddMoveRecipient.rva || !PART(512) || !listMoveRecipients(dimension, f, object)) {
+        walkPlayers(dimension, ask, [](const char *) { return true; });
+    }
+}
+
+#ifdef BEDROCK_THREADS_VERIFY
+// Asks the same with Endstone's own function and compares: who is asked about, and the answer
+void compareAsked(const void *dimension, int id, bool (*f)(void *, void *), void *object)
+{
+    const auto usual = g->each_player.original<EachPlayerFn>();
+    const auto add = [](void *list, void *player) {
+        static_cast<std::vector<void *> *>(list)->push_back(player);
+        return true;
+    };
+    std::vector<void *> expected, got;
+    usual(dimension, add, &expected);
+    askPlayers(id, add, &got);
+    ++verify.kinds[got == expected ? "ok each player" : "WRONG each player"];
+
+    const auto kind = reinterpret_cast<std::uintptr_t>(f) - g->base;
+    if (kind == bds::AddMoveRecipient.rva) {
+        // Whom it adds, how often they are told and when they were told last; then as if that had not been
+        auto &list = *at<Range<char> *>(object, bds::MoveList);
+        const auto &told = at<SeenMap>(at<void *>(object, bds::MoveTracker), bds::TrackerTold);
+        const auto times = [&] {
+            std::map<std::int64_t, std::uint64_t> all;
+            for (auto *n = told.first; n; n = n->next) {
+                all[n->id] = at<std::uint64_t>(n, sizeof(SeenMap::Node));
+            }
+            return all;
+        };
+        const auto take = [&] {
+            std::vector<std::string> all;
+            for (const auto *r = list.first; r != list.last; r += bds::MoveRecipientSize) {
+                all.push_back(std::string(r, 0xac) + r[0xb0] + std::string(r + bds::MoveRecipientInterval, 8));
+            }
+            return all;
+        };
+        if (list.first != list.last) {
+            ++verify.kinds["WRONG movement, not empty"];
+        }
+        const auto before = times();
+        usual(dimension, f, object);
+        const auto right = take();
+        const auto right_times = times();
+        list.last = list.first;
+        for (auto *n = told.first; n; n = n->next) {
+            const auto it = before.find(n->id);
+            at<std::uint64_t>(n, sizeof(SeenMap::Node)) = it != before.end() ? it->second : 0;
+        }
+        askPlayers(id, f, object);
+        verify.kinds[take() == right && times() == right_times ? "ok movement told" : "WRONG movement told"] += 1;
+        verify.kinds["ok movement, players told"] += right.size();
+        return;
+    }
+    if (kind == bds::AddTouching.rva) {
+        auto &list = at<Range<void *>>(at<void *>(object, 0), bds::BlocksTouching);
+        const auto before = list.last - list.first;
+        const auto take = [&] {
+            std::vector<void *> found(list.first + before, list.last);
+            list.last = list.first + before;
+            return found;
+        };
+        usual(dimension, f, object);
+        expected = take();
+        askPlayers(id, f, object);
+        got = take();
+        ++verify.kinds[got != expected ? "WRONG touching" : got.empty() ? "ok touching, nobody" : "ok touching"];
+    }
+    else if (kind == bds::AnyoneNear.rva || kind == bds::AnyoneNearChunk.rva) {
+        auto &answer = *at<char *>(object, kind == bds::AnyoneNear.rva ? 0x08 : 0x10);
+        const auto before = answer;
+        usual(dimension, f, object);
+        const auto right = answer;
+        answer = before;
+        askPlayers(id, f, object);
+        ++verify.kinds[answer != right ? "WRONG near a chunk" : right ? "ok near a chunk" : "ok near a chunk, nobody"];
+        answer = before;
+    }
+}
+#endif
+
+// Endstone's own loop over the players in a dimension, which the server uses thousands of times per tick. It notices in
+// the same way when somebody has joined or left, and is then left to do it.
+void eachPlayer(const void *dimension, bool (*f)(void *, void *), void *object)
+{
+    auto &s = *g;
+    const auto usual = [&] { s.each_player.original<EachPlayerFn>()(dimension, f, object); };
+    if (!onServerThread()) {
+        return usual();
+    }
+    TIMED(each_player);
+#ifdef BEDROCK_THREADS_COUNT
+    auto &asked = askers[{parts, reinterpret_cast<std::uintptr_t>(f) - s.base < 0x20000000 ? reinterpret_cast<std::uintptr_t>(f) - s.base : 0}];
+    ++asked.first;
+    const Timer timer{asked.second};
+#endif
+    if (!PART(256)) {
+        return usual();
+    }
+    if (!onlineIsKnown(dimension)) {
+        usual();
+        listOnline();
+        return;
+    }
+    const auto id = bds::vcall<int>(const_cast<void *>(dimension), bds::DimensionGetId);
+#ifdef BEDROCK_THREADS_VERIFY
+    compareAsked(dimension, id, f, object);
+    if (reinterpret_cast<std::uintptr_t>(f) - s.base == bds::AddMoveRecipient.rva) {
+        return;  // done already
+    }
+#endif
+    askPlayers(id, f, object);
+}
+
+bool installEachPlayer(const std::string &runtime)
+{
+    auto &n = *g;
+    for (const auto &fn : bds::EachPlayerAll) {
+        if (!patch::matches(patch::symbol(runtime, fn.name), fn)) {
+            return false;
+        }
+    }
+    n.active_players = static_cast<const Range<ActivePlayer> *>(patch::symbol(runtime, bds::ActivePlayers));
+    n.player_of_entity = reinterpret_cast<PlayerOfEntityFn>(patch::symbol(runtime, bds::PlayerOfEntity.name));
+    n.dimension_of = reinterpret_cast<DimensionOfFn>(patch::symbol(runtime, bds::DimensionOf.name));
+    return n.active_players && n.each_player.install(patch::symbol(runtime, bds::EachPlayer.name),
+                                                     reinterpret_cast<void *>(&eachPlayer), bds::EachPlayerPrologue);
 }
 
 // ---- The locator bar ----
@@ -2143,6 +2855,10 @@ std::string enable(const Settings &settings, const endstone::PluginManager &plug
              n.flush.install(&n.peer_vtable[bds::PeerFlush], reinterpret_cast<void *>(&flush)) &&
              n.get_status.install(&n.peer_vtable[bds::PeerGetStatus], reinterpret_cast<void *>(&getStatus)) &&
              n.receive.install(&n.peer_vtable[bds::PeerReceive], reinterpret_cast<void *>(&receive)) &&
+#ifdef BEDROCK_THREADS_VERIFY
+             n.player_can_see.install(&player_vtable[bds::PlayerCanSee / sizeof(void *)],
+                                      reinterpret_cast<void *>(&playerCanSee)) &&
+#endif
              n.destroy_player.install(&player_vtable[bds::PlayerDestroy],
                                       reinterpret_cast<void *>(&destroyPlayer<&State::destroy_player>)) &&
              n.delete_player.install(&player_vtable[bds::PlayerDelete],
@@ -2152,7 +2868,7 @@ std::string enable(const Settings &settings, const endstone::PluginManager &plug
              n.send_internal.install(address(bds::SendInternal), reinterpret_cast<void *>(&sendInternal)) &&
              n.send_to_multiple.install(address(bds::SendToMultiple), reinterpret_cast<void *>(&sendToMultiple)) &&
              n.update_visible.install(address(bds::UpdateVisible),
-                                      reinterpret_cast<void *>(&changeVisible<&State::update_visible>),
+                                      reinterpret_cast<void *>(&updateVisible),
                                       bds::UpdateVisiblePrologue) &&
              n.show_entities.install(address(bds::ShowEntities),
                                      reinterpret_cast<void *>(&showEntities),
@@ -2177,6 +2893,7 @@ std::string enable(const Settings &settings, const endstone::PluginManager &plug
         }
         if (ok) {
             installLocator(runtime);
+            installEachPlayer(runtime);
         }
     }
     if (!ok) {
@@ -2193,6 +2910,7 @@ void disable()
     }
     deliverAll();
     settle();
+    g->each_player.remove();
     g->tick_players.remove();
     g->update_waypoint.remove();
     g->update_place.remove();
@@ -2205,6 +2923,9 @@ void disable()
     g->update_pair.remove();
 #endif
     g->update_connections.remove();
+#ifdef BEDROCK_THREADS_VERIFY
+    g->player_can_see.remove();
+#endif
     g->destroy_player.remove();
     g->delete_player.remove();
     g->receive.remove();
@@ -2260,6 +2981,11 @@ Totals totals()
     counted.clear();
     for (const auto &[what, n] : rounds) {
         std::printf("COUNT %d rounds %lu, in ticks %lu\n", what, n, ticks[what]);
+    }
+    for (const auto &[who, c] : askers) {
+        const auto n = static_cast<double>(rounds[who.first]);
+        std::printf("ASKED %d %lx: %.0f calls, %.3f ms per round, %.0f ns each\n", who.first, who.second, static_cast<double>(c.first) / n,
+                    static_cast<double>(c.second) / 1e6 / n, static_cast<double>(c.second) / static_cast<double>(c.first));
     }
     for (const auto &[what, ns] : times) {
         std::printf("TIME %s %.3f ms per round\n", what.c_str(), static_cast<double>(ns) / 1e6 / static_cast<double>(rounds[std::stoi(what)]));
