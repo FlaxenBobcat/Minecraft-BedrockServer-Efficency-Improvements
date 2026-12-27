@@ -85,3 +85,7 @@ Needs clang 18 or later with libc++, CMake 3.25 and Ninja.
 `-DBEDROCK_THREADS_VERIFY=ON` makes a slow test build that asks the server's own code who should get each entity packet
 and compares. `bench/` has the load test. It expects the bot's repository, a prepared server
 folder and Endstone at paths you can change with its options (`--repo`, `--base`, `--endstone`, `--out`).
+
+## Licence
+
+[MIT](LICENSE)
