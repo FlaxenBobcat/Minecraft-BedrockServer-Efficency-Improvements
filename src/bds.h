@@ -133,7 +133,9 @@ inline constexpr NamedFn EachPlayerAll[] = {
 inline constexpr std::size_t PairSize = 0xd0, PairBar = 0x18, PairHasBar = 0xa0;  // WaypointTransmitter::Connection: one player on another one's bar
 
 // Virtual function tables of packets
-inline constexpr std::uintptr_t MoveDeltaPacket = 0xfa72b68, AddItemPacket = 0xfa8ca98;
+inline constexpr std::uintptr_t MoveDeltaPacket = 0xfa72b68, AddItemPacket = 0xfa8ca98, AddActorPacket = 0xfa8c958,
+                                AddPlayerPacket = 0xfa8cbd8, RemoveActorPacket = 0xfa652f8,
+                                PlayerLocationPacket = 0xfa6c798, SubChunkPacket = 0xfa51de8;
 // ServerPlayer's virtual function table, and the places of its two destructors there
 inline constexpr std::uintptr_t ServerPlayerTable = 0xfb11338;
 inline constexpr std::size_t PlayerDestroy = 8, PlayerDelete = 9;
@@ -178,6 +180,16 @@ inline constexpr std::size_t PacketReliability = 0x0c, PacketCompressibility = 0
 inline constexpr std::size_t MoveDeltaPacketSize = 0x88;
 // AddItemActorPacket: from its entity to its item, and what else is not behind a pointer
 inline constexpr std::size_t AddItemEntity = 0x48, AddItemStack = 0x60, AddItemRest = 0x68, AddItemEnd = 0xc0;
+// The others: what says which entity it is, and for PlayerLocationPacket everything that is sent
+inline constexpr std::size_t AddActorEntity = 0x30, AddPlayerEntity = 0x30, AddPlayerRuntimeId = 0x58,
+                             RemoveActorEntity = 0x30, PlayerLocationContent = 0x30;
+// SubChunkPacket, and one of its sub-chunks. Block data is a string, and may be missing; so may each height map, which
+// has a kind and 16 rows of 16, and the number of the block data in the player's cache.
+inline constexpr std::size_t PacketSubId = 0x10, SubChunkCached = 0x30, SubChunkDimension = 0x34, SubChunkList = 0x38,
+                             SubChunkCentre = 0x50;
+inline constexpr std::size_t SubChunkSize = 0x240, SubChunkOffset = 0, SubChunkResult = 3, SubChunkData = 0x08,
+                             SubChunkHasData = 0x20, SubChunkHeights = 0x28, SubChunkRendered = 0x12a,
+                             HeightsRows = 1, HeightsHasRows = 0x101, SubChunkBlob = 0x230, SubChunkHasBlob = 0x238;
 // NetworkStatistics
 inline constexpr std::size_t StatsPackets = 0xe0, StatsBytesSent = 0x23d8, StatEntryCount = 0x18, StatEntryBytes = 0x1c;
 // ServerNetworkHandler; its NetEventCallback base is 0x10 in

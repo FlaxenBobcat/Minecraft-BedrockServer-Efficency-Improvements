@@ -74,6 +74,9 @@ private:
         if (t.listened) {
             say("Another plugin looks at every packet that is sent (PacketSendEvent), so packets are not collected.");
         }
+        if (t.terrain_wrong) {
+            say("Terrain packets written here differed from the server's, so the server writes them all. Please report this.");
+        }
     }
 
     // plugins/bedrock_threads/config.toml: name = value, one per line
@@ -126,7 +129,7 @@ private:
     bool active_ = false;
 };
 
-ENDSTONE_PLUGIN("bedrock_threads", "0.3.0", BedrockThreads)
+ENDSTONE_PLUGIN("bedrock_threads", "0.4.0", BedrockThreads)
 {
     description = "Makes sending packets to many players much cheaper, and spreads part of it over several threads";
     command("threads").description("Shows what Bedrock Threads has done, or turns its worker threads on or off").usages("/threads", "/threads (on|off)<state: ThreadsState>" THREADS_USAGE).permissions("bedrock_threads.command");

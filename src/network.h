@@ -29,6 +29,7 @@ struct Totals {
     std::uint64_t packets = 0;   // packets collected
     std::uint64_t sends = 0;     // packet × player
     std::uint64_t direct = 0;    // sends that had to go the usual way
+    bool terrain_wrong = false;  // terrain written here differed from the server's, so the server writes it now
     bool listened = false;       // another plugin looks at every packet, so all go the usual way now
 };
 

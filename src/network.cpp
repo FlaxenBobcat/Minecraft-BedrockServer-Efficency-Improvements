@@ -236,6 +236,15 @@ struct RepeatedItem {
     std::array<char, bds::AddItemEnd - bds::AddItemEntity> content;
 };
 
+// The same for packets that are known by a few numbers in them: which entity they are about, or all of what they say
+struct RepeatedKnown {
+    std::array<std::uint64_t, 4> what{};  // the kind of packet, then the numbers
+    std::uint64_t moment = 0;             // the round, or the time of telling everyone about new entities
+    std::int64_t time = 0;
+    std::uint32_t number = 0, size = 0;
+    std::uint8_t sub_id = 0;
+};
+
 // One entity in one player's map of what it sees: ShowEntities finds or adds these. It gets `noted` instead of the real
 // entry; what it writes there is written to the maps afterwards.
 struct Look {
@@ -379,7 +388,11 @@ struct State {
     std::vector<Tally> tallies;
     Repeated move;
     bool telling = false;  // everyone is being told about new entities
+    std::uint64_t tellings = 0;
     std::vector<RepeatedItem> items;
+    std::array<RepeatedKnown, 1024> known;  // each at the place its hash gives, until another one takes it
+    std::array<std::uint32_t, 128> terrain_checks{};  // packets with terrain written so far, by what is in them
+    bool terrain_wrong = false;
     Looking looking;
     Locator locator;
     void *network = nullptr;
@@ -1945,16 +1958,191 @@ void sendItem(void *network, const void *id, void *packet, std::uint8_t sub_id)
     }
 }
 
+// What says that a packet is the same as an earlier one. False if this kind is not looked at.
+[[nodiscard]] bool knownBy(std::uintptr_t type, const void *packet, RepeatedKnown &r)
+{
+    const auto &s = *g;
+    const auto take = [&](std::size_t to, std::size_t from, std::size_t size) {
+        std::memcpy(&r.what[to], static_cast<const char *>(packet) + from, size);
+    };
+    r.what[0] = type;
+    // Nothing in the world changes until all players have been told, and the server makes these packets without
+    // looking at who gets them, so the same entity is also the same packet
+    r.moment = s.tellings;
+    switch (type) {
+    case bds::AddActorPacket:
+        take(1, bds::AddActorEntity, 16);
+        return s.telling && PART(4096);
+    case bds::AddPlayerPacket:
+        take(1, bds::AddPlayerEntity, 16);
+        take(3, bds::AddPlayerRuntimeId, 8);
+        return s.telling && PART(4096);
+    case bds::RemoveActorPacket:
+        take(1, bds::RemoveActorEntity, 8);
+        return s.telling && PART(4096);
+    case bds::PlayerLocationPacket:
+        take(1, bds::PlayerLocationContent, 24);
+        r.moment = s.round;
+        return PART(16384);
+    default:
+        return false;
+    }
+}
+
+void sendKnown(void *network, const void *id, void *packet, std::uint8_t sub_id, RepeatedKnown &now_sent)
+{
+    auto &s = *g;
+    std::uint64_t hash = sub_id;
+    for (const auto n : now_sent.what) {
+        hash = (hash ^ n) * 0x9e3779b97f4a7c15ULL;
+        hash ^= hash >> 32;
+    }
+    auto &r = s.known[hash % s.known.size()];
+    if (r.moment == now_sent.moment && r.sub_id == sub_id && r.what == now_sent.what &&
+        trySendAgain(network, id, packet, r)) {
+        return;
+    }
+    r.moment = 0;
+    if (sendFirst(network, id, packet, sub_id)) {
+        now_sent.number = static_cast<std::uint32_t>(s.captured);
+        now_sent.size = static_cast<std::uint32_t>(s.packets[now_sent.number].data.size());
+        now_sent.sub_id = sub_id;
+        now_sent.time = now();
+        r = now_sent;
+    }
+}
+
+// Writes a packet with terrain. All of it is in the packet already; the server's own way, which finds out about every
+// value from a description of the packet, takes many times as long. Returns what is in it, for `sendTerrain`.
+std::size_t writeTerrain(void *packet, std::uint8_t sub_id, std::string &out)
+{
+    const auto *list = at<const char *>(packet, bds::SubChunkList), *end = at<const char *>(packet, bds::SubChunkList + 8);
+    const auto dataOf = [](const char *sub_chunk) {
+        return at<bool>(sub_chunk, bds::SubChunkHasData) ? std::string_view(at<std::string>(sub_chunk, bds::SubChunkData))
+                                                         : std::string_view();
+    };
+    std::size_t most = 64;
+    for (const auto *c = list; c != end; c += bds::SubChunkSize) {
+        most += 600 + dataOf(c).size();
+    }
+    out.clear();
+    out.reserve(most);
+    const auto number = [&out](std::uint32_t n) {
+        for (; n >= 0x80; n >>= 7) {
+            out.push_back(static_cast<char>(n | 0x80));
+        }
+        out.push_back(static_cast<char>(n));
+    };
+    const auto dimension = at<std::int32_t>(packet, bds::SubChunkDimension);
+    std::size_t kind = std::min<std::uint32_t>(static_cast<std::uint32_t>(dimension), 3);
+    number(static_cast<std::uint32_t>(bds::vcall<int>(packet, bds::PacketGetId)) | std::uint32_t{sub_id} << 10 |
+           std::uint32_t{at<std::uint8_t>(packet, bds::PacketSubId)} << 12);
+    out.push_back(at<char>(packet, bds::SubChunkCached));
+    number(static_cast<std::uint32_t>(dimension) << 1 ^ static_cast<std::uint32_t>(dimension >> 31));
+    out.append(static_cast<const char *>(packet) + bds::SubChunkCentre, 12);
+    number(static_cast<std::uint32_t>((end - list) / bds::SubChunkSize));
+    for (const auto *c = list; c != end; c += bds::SubChunkSize) {
+        const bool has_data = at<bool>(c, bds::SubChunkHasData), has_blob = at<bool>(c, bds::SubChunkHasBlob);
+        out.append(c + bds::SubChunkOffset, 3);
+        out.push_back(at<char>(c, bds::SubChunkResult));
+        out.push_back(has_data ? 1 : 0);
+        if (has_data) {
+            const auto data = dataOf(c);
+            number(static_cast<std::uint32_t>(data.size()));
+            out.append(data);
+        }
+        for (const auto place : {bds::SubChunkHeights, bds::SubChunkRendered}) {
+            const auto *heights = c + place;
+            const bool has_rows = at<bool>(heights, bds::HeightsHasRows);
+            out.push_back(*heights);
+            out.push_back(has_rows ? 1 : 0);
+            for (std::size_t row = 0; has_rows && row < 16; ++row) {
+                out.push_back(16);
+                out.append(heights + bds::HeightsRows + row * 16, 16);
+            }
+            kind |= *heights > 2 ? 4 : 0;
+        }
+        out.push_back(has_blob ? 1 : 0);
+        if (has_blob) {
+            out.append(c + bds::SubChunkBlob, 8);
+        }
+        kind |= (at<char>(c, bds::SubChunkResult) != 1 ? 8 : 0) | (has_data ? 0 : 16) | (has_blob ? 32 : 0);
+    }
+    return kind | (sub_id != 0 ? 64 : 0);
+}
+
+// Terrain that a player asked for. As a precaution the first packets of each kind, and later on one in 256, are also
+// written by the server. Should they ever differ, the server's one is sent, and the server writes all of them from then
+// on.
+[[nodiscard]] bool sendTerrain(void *network, const void *id, void *packet, std::uint8_t sub_id)
+{
+    auto &s = *g;
+    if (s.terrain_wrong || !collectable(packet) || at<std::uint8_t>(packet, bds::SubChunkCached) != 0 ||
+        !nobodyFilters(static_cast<char *>(network) - bds::NetworkBase)) {
+        return false;
+    }
+    auto number = static_cast<std::uint32_t>(s.packet_count);
+    if (s.packets.size() == number) {
+        s.packets.emplace_back();
+    }
+    ++s.packet_count;
+    auto &written = s.packets[number].data;
+    auto &checks = s.terrain_checks[writeTerrain(packet, sub_id, written)];
+    s.packets[number].reliability = at<int>(packet, bds::PacketReliability);
+#ifndef BEDROCK_THREADS_VERIFY
+    if (checks < 16 || checks % 256 == 0)
+#endif
+    {
+        s.capture = State::Capture::Only;
+        s.captured = -1;
+        s.send.original<SendFn>()(network, id, packet, sub_id);
+        s.capture = State::Capture::No;
+        if (s.captured < 0) {
+            return false;
+        }
+        const auto theirs = static_cast<std::uint32_t>(s.captured);
+        const bool same = s.packets[theirs].data == s.packets[number].data;
+#ifdef BEDROCK_THREADS_VERIFY
+        ++verify.kinds[(same ? "ok terrain, kind " : "DIFFERENT terrain, kind ") +
+                       std::to_string(&checks - s.terrain_checks.data())];
+#endif
+        if (!same) {
+            s.terrain_wrong = s.totals.terrain_wrong = true;
+            number = theirs;
+        }
+    }
+    ++checks;
+    const Repeated r{s.round, number, static_cast<std::uint32_t>(s.packets[number].data.size()), sub_id, now(), {}};
+#ifdef BEDROCK_THREADS_COUNT
+    countPacket("terrain", bds::vcall<int>(packet, bds::PacketGetId), 1, r.size);
+#endif
+    return sendAgain(network, id, packet, r);
+}
+
 void send(void *network, const void *id, void *packet, std::uint8_t sub_id)
 {
     auto &s = *g;
-    const auto type = at<std::uintptr_t>(packet, 0) - s.base;
-    const bool move = type == bds::MoveDeltaPacket && PART(2), item = type == bds::AddItemPacket && s.telling && PART(4);
-    if ((!move && !item) || !onServerThread() || !canCollect()) {
-        s.send.original<SendFn>()(network, id, packet, sub_id);
-        return;
+    if (onServerThread() && canCollect()) {
+        const auto type = at<std::uintptr_t>(packet, 0) - s.base;
+        if (type == bds::MoveDeltaPacket && PART(2)) {
+            sendMove(network, id, packet, sub_id);
+            return;
+        }
+        if (type == bds::AddItemPacket && s.telling && PART(4)) {
+            sendItem(network, id, packet, sub_id);
+            return;
+        }
+        if (type == bds::SubChunkPacket) {
+            if (PART(8192) && sendTerrain(network, id, packet, sub_id)) {
+                return;
+            }
+        }
+        else if (RepeatedKnown known; knownBy(type, packet, known)) {
+            sendKnown(network, id, packet, sub_id, known);
+            return;
+        }
     }
-    (move ? sendMove : sendItem)(network, id, packet, sub_id);
+    s.send.original<SendFn>()(network, id, packet, sub_id);
 }
 
 // Telling players about new entities and about those that are gone goes through everything each of them sees, mostly to
@@ -2122,6 +2310,7 @@ void forEachUser(const void *users, const void *function)
                          at<std::uintptr_t>(at<void *>(f, 0), 0x30) == s.base + bds::UpdateVisibleForUser;
     if (telling) {
         s.items.clear();
+        ++s.tellings;
         s.telling = true;
         TIMED(tell_about_entities);
         lookAhead();

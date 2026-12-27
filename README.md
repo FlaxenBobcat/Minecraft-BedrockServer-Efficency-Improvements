@@ -13,6 +13,9 @@ online, BDS spends most of each tick on one thread working out who gets which pa
   the players for whom something has to appear or disappear.
 - **Questions about players:** "who is near this block?", "who has to know that this mob moved?" and the like are asked
   hundreds of times per tick. The server needs the answer at once, so they stay on its thread, but are answered faster.
+- **Building packets:** a mob, player or position that several players are told about is written once instead of once for
+  each of them, and terrain is written directly instead of through the server's slow general way. As a precaution the server
+  writes some of the terrain packets too; should one ever differ, it writes all of them from then on.
 
 ## What it does not do
 
@@ -53,6 +56,21 @@ restart. The log should say `Active with N worker thread(s)`. Back up your world
 
 Server and bots shared one 4-core machine, so these numbers vary between runs. Bots were mining and walking near spawn,
 except where noted. A tick has to take under 50 ms for 20 ticks per second (TPS).
+
+Version 0.4.0: average time to send one packet, with and without what is new since 0.3.0, switched every few seconds in the
+same session:
+
+| Packet | 120 bots | 200 bots |
+|---|---|---|
+| New mob | 42.4 → 4.7 µs | 54.8 → 10.6 µs |
+| New player | 70.5 → 36.9 µs | 84.5 → 45.6 µs |
+| Terrain | 19.8 → 5.9 µs | 33.4 → 10.4 µs |
+| Mob gone | 1.9 → 0.6 µs | 2.5 → 0.5 µs |
+| Position of a player | 3.3 → 2.1 µs | 3.9 → 1.4 µs |
+
+That comes to about 0.7 ms per tick at 120 bots and 5 ms at 200. The CPU time of whole ticks varies more than that: measured
+that way it saves 1.1 ± 0.7, 0.4 ± 0.8 and 1.4 ± 0.7 ms of 35 to 39 ms at 120 bots, and nothing could be shown at 200
+(-3.7 ± 5.8 of about 100 ms).
 
 Version 0.3.0 with and without what is new since 0.2.0, switched every 4 s in the same session (120 bots, 6 pairs each,
 ± standard error): it saves **3.8 ± 1.2 and 4.4 ± 1.1 ms** of the server thread's CPU time per tick, about a tenth (35.8 instead
