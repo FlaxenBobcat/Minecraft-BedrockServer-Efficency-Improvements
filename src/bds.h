@@ -40,6 +40,28 @@ inline constexpr Fn ShowInChunks{0xcc85720, 2194, 0x92b6b2d4bb54b4e9ULL};    // 
 inline constexpr Fn AddRecipient{0xcc874d0, 437, 0x85abe3739c5f211dULL};     // SendForEntity, for one player
 inline constexpr Fn CanSeeThunk{0xcc79d00, 18, 0x36637a73c2ed989fULL};       // Dimension: does a player see an entity
 inline constexpr Fn CanSee{0x9be8160, 354, 0xecbfea040d5ef96bULL};           // Player: the same
+// A player looks for entities it touches, and tells each of those that it sees. ServerPlayer's own answer to that is only a
+// return, so players need not be looked for. And once a tick: which entities players see now, and telling them.
+inline constexpr Fn TouchOthers{0xc1327d0, 288, 0x41323678e3a6555aULL};
+inline constexpr Fn TouchedNothing{0xb736850, 1, 0xaf647e4c8602ffd2ULL};
+inline constexpr Fn LookAround{0xcb0fa40, 732, 0xba1f29f2088e2b60ULL};
+// WebRTC: all connections share one UDP socket. Whenever it has sent a packet, it tells every connection's port, that tells
+// its ICE transport, that the DTLS one, and that the RTP one, which has a list of callbacks: only connections with sound or
+// pictures have some there.
+inline constexpr std::uintptr_t SocketSendToSlot = 0xf874180;
+inline constexpr Fn SocketSendTo{0x3ae39b0, 254, 0xae59bf5b1b8107deULL};
+inline constexpr Fn PortSentPacket{0x38e9570, 87, 0xc26d344f29fa28b4ULL};
+inline constexpr Fn IceSentPacket{0x38f54f0, 90, 0x77b041938ef08e56ULL};
+inline constexpr Fn DtlsSentPacket{0x395ce70, 90, 0x27a00c125c0c7bb6ULL};
+inline constexpr Fn RtpSentPacket{0x3a44350, 596, 0x3d667bf7267f80ccULL};
+inline constexpr std::size_t SocketSentList = 0x48, PortSentList = 0xc0, IceSentList = 0xf0, DtlsSentList = 0xf0,
+                             RtpSentCallbacks = 0xe0;
+// A list's entry: who is told, and with which member function
+inline constexpr std::size_t SentNext = 8, SentObject = 0x18, SentMethod = 0x20, SentAdjust = 0x28;
+// … and for every packet received, it asks each port for its connection with the sender
+inline constexpr Fn PortGetConnection{0x38b1540, 157, 0xc21c2e6b37ee2abeULL};
+inline constexpr std::uintptr_t PortGetConnectionSlots[] = {0xf866fa0, 0xf867148};  // UDPPort, StunPort
+inline constexpr std::size_t AddressFamily = 0x20, AddressIp = 0x24, AddressPort = 0x38;
 inline constexpr Fn UniqueId{0xb722fe0, 262, 0xd1bccd7c150fb4ffULL};         // Actor::getOrCreateUniqueID
 inline constexpr Fn GlobalPacketSent{0x87045f0, 140, 0x1b3f75c20c1118a2ULL}; // process-wide statistics, one packet sent
 inline constexpr Fn AllowOutgoing{0x87cfcf0, 9, 0x486a222320473a16ULL};      // allowOutgoingPacket, thunk
@@ -81,7 +103,10 @@ inline constexpr Fn All[] = {GetServerPlayer, SendToMultiple,  SendInternal,    
                              Send,            ForEachUser,     SeenEntry,       CanSeePositionThunk,
                              CanSeePosition,  CollectNear,     AddNear,         MoveDelta,
                              ShowInChunks,    UpdateConnections, AddTouching,  AnyoneNear,
-                             AnyoneNearChunk, AddMoveRecipient, MayTellOfMove, MoveSettings};
+                             AnyoneNearChunk, AddMoveRecipient, MayTellOfMove, MoveSettings,
+                             TouchOthers,     TouchedNothing,  LookAround,
+                             SocketSendTo,    PortSentPacket,  IceSentPacket,
+                             DtlsSentPacket,  RtpSentPacket,   PortGetConnection};
 
 // Endstone's own functions for the locator bar, by name. What they do is only known for the version these hashes are of.
 struct NamedFn {
@@ -117,6 +142,19 @@ inline constexpr NamedFn Locator[] = {
 inline constexpr NamedFn EachPlayer{"_ZNK9Dimension13forEachPlayerEN5brstd12function_refIFbR6PlayerES4_EE", 1426,
                                     0xe8406d22cc1a0b5eULL};
 inline constexpr const char *ActivePlayers = "_ZN12_GLOBAL__N_114active_playersE";
+// Compression of what a player is sent, by Endstone and its libdeflate
+inline constexpr const char *CompressedPeerTable = "_ZTVN8endstone4core29EndstoneCompressedNetworkPeerE";
+inline constexpr NamedFn CompressedSendPacket{
+    "_ZN8endstone4core29EndstoneCompressedNetworkPeer10sendPacketERKNSt3__112basic_stringIcNS2_11char_traitsIcEENS2_"
+    "9allocatorIcEEEEN11NetworkPeer11ReliabilityE15Compressibility",
+    934, 0x119f3596a26723a4ULL};
+inline constexpr NamedFn DeflateAlloc{"libdeflate_alloc_compressor", 12, 0x8042c4f4656579ebULL};
+inline constexpr NamedFn DeflateCompress{"libdeflate_deflate_compress", 128, 0x70fe2e421ead6a0aULL};
+inline constexpr NamedFn DeflateBound{"libdeflate_deflate_compress_bound", 49, 0x93c2a9bafcde2996ULL};
+inline constexpr NamedFn DeflateFree{"libdeflate_free_compressor", 18, 0xf52277879b846bddULL};
+inline constexpr std::size_t CompressedNext = 0x08, CompressedEnabled = 0x48, CompressedHybrid = 0x49,
+                             CompressedThreshold = 0x58, CompressedAlgorithm = 0x5a;
+inline constexpr int Incompressible = 1;
 inline constexpr NamedFn PlayerOfEntity{"_ZN6Player16tryGetFromEntityER13EntityContextb", 168, 0xfa224af5f7aa8e98ULL};
 inline constexpr NamedFn DimensionOf{"_ZNK5Actor22getPersistentComponentI22DimensionTypeComponentEEN3gsl8not_nullIPKT_EEv",
                                      203, 0x840fd2ec4ce4a499ULL};
@@ -138,7 +176,7 @@ inline constexpr std::uintptr_t MoveDeltaPacket = 0xfa72b68, AddItemPacket = 0xf
                                 PlayerLocationPacket = 0xfa6c798, SubChunkPacket = 0xfa51de8;
 // ServerPlayer's virtual function table, and the places of its two destructors there
 inline constexpr std::uintptr_t ServerPlayerTable = 0xfb11338;
-inline constexpr std::size_t PlayerDestroy = 8, PlayerDelete = 9;
+inline constexpr std::size_t PlayerTouched = 0x138 / 8, PlayerDestroy = 8, PlayerDelete = 9;
 // What ForEachUser calls to have UpdateVisible done
 inline constexpr std::uintptr_t UpdateVisibleForUser = 0xcb34ff0;
 inline constexpr std::uintptr_t EventHandlerDispatch = 0x93a9d20;
@@ -149,7 +187,7 @@ inline constexpr std::uintptr_t GlobalCountersReady = 0xff952d0, GlobalPacketsSe
 inline constexpr std::size_t SendForEntityPrologue = 15, SendForPositionPrologue = 18, UpdateVisiblePrologue = 17,
                              ShowEntitiesPrologue = 17, ShowEntityPrologue = 16, UpdateConnectionsPrologue = 17,
                              TickPlayersPrologue = 17, CreateConnectionPrologue = 17, SendPlayerLocationPrologue = 16,
-                             EachPlayerPrologue = 17;
+                             EachPlayerPrologue = 17, TouchOthersPrologue = 16, LookAroundPrologue = 15;
 
 template <typename T>
 T &at(const void *base, std::size_t offset)

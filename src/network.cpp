@@ -19,7 +19,9 @@
 #include <pthread.h>
 
 #include "bds.h"
+#include "compress.h"
 #include "patch.h"
+#include "sockets.h"
 #include "workers.h"
 
 namespace network {
@@ -38,6 +40,7 @@ using FlushFn = void (*)(void *peer, void *callback);
 using GetStatusFn = void *(*)(void *result, void *peer);
 using ReceiveFn = int (*)(void *peer, void *data, const void *time);
 using DestroyFn = void (*)(void *player);
+using LookAroundFn = void (*)(void *level, const void *tick);
 using UpdateConnectionsFn = void (*)(void *network, void *players);
 using SendForEntityFn = void (*)(void *dimension, void *actor, void *packet, void *except);
 using SendForPositionFn = void (*)(void *dimension, const void *position, void *packet, const void *except);
@@ -77,6 +80,13 @@ constexpr std::size_t kParallelChecks = 4096;
 constexpr std::size_t kParallelLooks = 2048;
 // The same for comparing players that moved with all others for the locator bar, in pairs
 constexpr std::size_t kParallelPairs = 256;
+// From this many players on, some things that nobody notices are done less often
+#ifdef BEDROCK_THREADS_VERIFY
+constexpr std::size_t kManyPlayers = 40;
+#else
+constexpr std::size_t kManyPlayers = 100;
+#endif
+constexpr unsigned kLocatorTicks = 4;  // the locator bar
 // Room for packets is reused; that of larger ones is given back
 constexpr std::size_t kKeptCapacity = 4096;
 
@@ -322,6 +332,8 @@ struct Locator {
     void *manager = nullptr;
     std::vector<Moved> moved;
     std::size_t count = 0;
+    std::vector<std::uint32_t> users;  // who was online when it was last done
+    unsigned waited = 0;
 };
 thread_local Moved *comparing = nullptr;  // what this thread works on
 
@@ -350,9 +362,12 @@ struct State {
     DimensionOfFn dimension_of = nullptr;
     const void *registry = nullptr, *dimension_ids = nullptr;  // a registry, and its storage of actors' dimensions
     patch::Hook tick_players, update_waypoint, create_connection, send_player_location, update_place;
-#ifdef BEDROCK_THREADS_COUNT
     patch::Hook locator_tick;
-#endif
+    patch::Hook touch_others, look_around;
+    bool touching = false;        // a player is looking for what it touches, which does not matter to other players
+    bool may_skip_touched = false;
+    std::uint64_t looked = 0;     // times the server wanted to work out who sees what
+    std::uint64_t server_ticks = 0;
 #ifdef BEDROCK_THREADS_VERIFY
     patch::Hook update_pair;
     UpdatePairFn update_bar = nullptr, update_location = nullptr;
@@ -410,6 +425,11 @@ struct State {
     Totals totals;
 };
 std::unique_ptr<State> g;
+
+[[nodiscard]] bool manyPlayers()
+{
+    return g->settings.many_players && g->online.players.size() >= kManyPlayers;
+}
 
 [[nodiscard]] bool onServerThread()
 {
@@ -679,6 +699,10 @@ struct Leave {
         deliver(p.peer, p.leaving_packets, p.leaving_seen, s.leaving_packets);
         if (p.update) {
             p.update = false;
+            // This sends the batch: another thread will want it compressed
+            if (PART(1048576)) {
+                compress::offer(*at<std::string *>(batchOf(p.peer), bds::PeerBatchBuffer));
+            }
             s.update.original<UpdateFn>()(p.peer);
         }
         p.busy.store(false, std::memory_order_release);
@@ -822,6 +846,12 @@ void updateConnections(void *network, void *players)
     ++rounds[parts];
 #endif
     s.updating = all;
+    if (++s.server_ticks % 20 == 0) {
+        compress::setLevel(manyPlayers() && PART(2097152) ? 1 : 6);
+    }
+    if (s.server_ticks % 10 == 0) {
+        sockets::update(PART(524288), PART(4194304));
+    }
     s.update_connections.original<UpdateConnectionsFn>()(network, players);
     if (!all) {
         return;
@@ -1629,9 +1659,11 @@ void sendForEntity(void *dimension, void *actor, void *packet, void *except)
 }
 
 // Calls f for every player who is online, not removed and in this dimension, as Endstone does. Most of the time goes into
-// waiting for memory, so `mayMatter` can say early that f would do nothing for a player. With `Before` it is asked before
-// anything else, and may then only look at what belongs to the player itself: components may be gone already.
-template <bool Before = false, typename F, typename M>
+// waiting for memory, so `mayMatter` can say early that f would do nothing for a player. If all it looks at is behind one
+// pointer of the player, `Early` says where that is, and `Part` which part of it: then it is asked before anything else.
+// What it sees may be out of date if the player is about to go, but the memory is still there: the server never gives back
+// that of components.
+template <std::size_t Early = 0, std::size_t Part = 0, typename F, typename M>
 void walkPlayers(int dimension, F &&f, M &&mayMatter)
 {
     const auto &players = g->online.players;
@@ -1640,29 +1672,29 @@ void walkPlayers(int dimension, F &&f, M &&mayMatter)
         // Ask for the memory of those who come next in advance: first the player, then what it points to
         if (i + 12 < players.size()) {
             const auto *next = players[i + 12];
-            __builtin_prefetch(next + (Before ? bds::PlayerView : bds::ActorRegistry));
-            if (!Before) {
+            __builtin_prefetch(next + (Early ? Early : bds::ActorRegistry));
+            if (!Early) {
                 __builtin_prefetch(next + bds::ActorPosition);
                 __builtin_prefetch(next + bds::ActorRemoved);
             }
         }
         if (i + 6 < players.size()) {
             const auto *next = players[i + 6];
-            if (Before) {
-                __builtin_prefetch(at<const char *>(next, bds::PlayerView) + bds::ViewX);
+            if (Early) {
+                __builtin_prefetch(at<const char *>(next, Early) + Part);
             }
             else {
                 __builtin_prefetch(at<const char *>(next, bds::ActorPosition));
                 __builtin_prefetch(at<const char *>(next, bds::ActorBox));
             }
         }
-        if (Before && !mayMatter(player)) {
+        if (Early && !mayMatter(player)) {
             continue;
         }
         const auto *registry = at<const void *>(player, bds::ActorRegistry);
         if (placeOf(registry, bds::RegistrySparse, at<std::uint32_t>(player, bds::ActorEntity)) <
                 at<std::size_t>(registry, bds::RegistryAlive) &&
-            (Before || mayMatter(player)) && !at<bool>(player, bds::ActorRemoved) && dimensionOf(player) == dimension && !f(player)) {
+            (Early || mayMatter(player)) && !at<bool>(player, bds::ActorRemoved) && dimensionOf(player) == dimension && !f(player)) {
             break;
         }
     }
@@ -1789,7 +1821,7 @@ void sendForPosition(void *dimension, const void *position, void *packet, const 
     if (PART(2048) && onlineIsKnown(dimension)) {
         // Whether a player is near is the quickest to find out, so that comes before whether it is really there
         context.place = SIZE_MAX;
-        walkPlayers<true>(
+        walkPlayers<bds::PlayerView, bds::ViewX>(
             bds::vcall<int>(dimension, bds::DimensionGetId),
             [&](char *player) {
                 add(context, player);
@@ -2666,16 +2698,22 @@ void askPlayers(int dimension, bool (*f)(void *, void *), void *object)
             low[i] = box[i + 3] < box[i] ? box[i + 3] : box[i];
             high[i] = box[i + 3] > box[i] ? box[i + 3] : box[i];
         }
-        walkPlayers(dimension, ask, [&](const char *player) {
+        const auto touches = [&](const char *player) {
             const auto *mine = at<const float *>(player, bds::ActorBox);
             return !(mine[0] >= high[0] || low[0] >= mine[3] || mine[1] >= high[1] || low[1] >= mine[4] ||
                      mine[2] >= high[2] || low[2] >= mine[5]);
-        });
+        };
+        if (PART(65536)) {
+            walkPlayers<bds::ActorBox>(dimension, ask, touches);
+        }
+        else {
+            walkPlayers(dimension, ask, touches);
+        }
     }
     else if (kind == bds::AnyoneNear.rva || kind == bds::AnyoneNearChunk.rva) {
         const auto *chunk = at<const std::uint32_t *>(object, 0);
         const auto distance = *at<const std::uint32_t *>(object, kind == bds::AnyoneNear.rva ? 0x10 : 0x08);
-        walkPlayers(dimension, ask, [&](const char *player) {
+        const auto near = [&](const char *player) {
             const auto where = chunkOf(player);
             if (!where) {
                 return true;
@@ -2683,7 +2721,13 @@ void askPlayers(int dimension, bool (*f)(void *, void *), void *object)
             const auto x = chunk[0] - static_cast<std::uint32_t>((*where)[0]);
             const auto z = chunk[1] - static_cast<std::uint32_t>((*where)[1]);
             return x * x + z * z <= distance;
-        });
+        };
+        if (PART(65536)) {
+            walkPlayers<bds::ActorPosition>(dimension, ask, near);
+        }
+        else {
+            walkPlayers(dimension, ask, near);
+        }
     }
     else if (kind != bds::AddMoveRecipient.rva || !PART(512) || !listMoveRecipients(dimension, f, object)) {
         walkPlayers(dimension, ask, [](const char *) { return true; });
@@ -2790,6 +2834,12 @@ void eachPlayer(const void *dimension, bool (*f)(void *, void *), void *object)
         listOnline();
         return;
     }
+    if (s.touching && PART(32768) && reinterpret_cast<std::uintptr_t>(f) - s.base == bds::AddTouching.rva) {
+#ifdef BEDROCK_THREADS_VERIFY
+        if (++verify.kinds["ok touching players left out"] % 2 != 0)  // compared the other times
+#endif
+        return;
+    }
     const auto id = bds::vcall<int>(const_cast<void *>(dimension), bds::DimensionGetId);
 #ifdef BEDROCK_THREADS_VERIFY
     compareAsked(dimension, id, f, object);
@@ -2798,6 +2848,28 @@ void eachPlayer(const void *dimension, bool (*f)(void *, void *), void *object)
     }
 #endif
     askPlayers(id, f, object);
+}
+
+// A player looks for entities that it touches, such as items to pick up. The server also lists all players there and then
+// asks for each whether it is seen, only to tell it something that players do nothing about.
+void touchOthers(void *player)
+{
+    auto &s = *g;
+    const bool before = std::exchange(s.touching, s.may_skip_touched && onServerThread());
+    s.touch_others.original<DestroyFn>()(player);
+    s.touching = before;
+}
+
+// Works out what every player sees, and tells them about entities that are new or gone. With many players online this is
+// done every second tick.
+void lookAround(void *level, const void *tick)
+{
+    auto &s = *g;
+    if (PART(131072) && onServerThread() && ++s.looked % 2 != 0 && manyPlayers()) {
+        return;
+    }
+    TIMED(look_around);
+    s.look_around.original<LookAroundFn>()(level, tick);
 }
 
 bool installEachPlayer(const std::string &runtime)
@@ -2921,21 +2993,34 @@ bool updatePlace(void *waypoint, const void *player)
     return (s.locator.collecting || !PART(64)) && s.update_place.original<UpdatePlaceFn>()(waypoint, player);
 }
 
-#ifdef BEDROCK_THREADS_COUNT
+// With many players online, each gets news on its bar every few ticks
+[[nodiscard]] bool slowLocator()
+{
+    return PART(262144) && manyPlayers();
+}
+
 void locatorTick(void *manager, void *player, bool enabled)
 {
+    if (slowLocator() && (at<std::uint32_t>(player, bds::ActorEntity) + g->server_ticks) % kLocatorTicks != 0) {
+        return;
+    }
     TIMED(locator_bar);
     g->locator_tick.original<LocatorTickFn>()(manager, player, enabled);
 }
-#endif
 
 // Goes through all players once a tick, and calls updateWaypoint for those that moved, as the last thing it does.
 // Between these calls it only does pairs of which the other one did not move.
 void tickPlayers(void *manager)
 {
-    TIMED(tick_players);
     auto &s = *g;
     auto &l = s.locator;
+    // Whoever came or left is dealt with at once
+    if (slowLocator() && s.online.users == l.users && ++l.waited < kLocatorTicks) {
+        return;
+    }
+    l.waited = 0;
+    l.users = s.online.users;
+    TIMED(tick_players);
     const auto original = s.tick_players.original<TickPlayersFn>();
     if (!PART(64)) {
 #ifdef BEDROCK_THREADS_COUNT
@@ -2997,9 +3082,7 @@ bool installLocator(const std::string &runtime)
 #ifdef BEDROCK_THREADS_VERIFY
            n.update_pair.install(address(bds::UpdatePair), reinterpret_cast<void *>(&updatePair)) &&
 #endif
-#ifdef BEDROCK_THREADS_COUNT
            n.locator_tick.install(address(bds::LocatorTick), reinterpret_cast<void *>(&locatorTick)) &&
-#endif
            n.update_place.install(address(bds::UpdatePlace), reinterpret_cast<void *>(&updatePlace)) &&
            n.update_waypoint.install(address(bds::UpdateWaypoint), reinterpret_cast<void *>(&updateWaypoint)) &&
            n.tick_players.install(address(bds::TickPlayers), reinterpret_cast<void *>(&tickPlayers),
@@ -3039,6 +3122,7 @@ std::string enable(const Settings &settings, const endstone::PluginManager &plug
         ok = n.get_server_player.install(address(bds::GetServerPlayer), reinterpret_cast<void *>(&getServerPlayer));
     }
     if (ok && settings.batching) {
+        n.may_skip_touched = player_vtable[bds::PlayerTouched] == address(bds::TouchedNothing);
         n.original_send_packet = reinterpret_cast<SendPacketFn>(n.peer_vtable[bds::PeerSendPacket]);
         ok = n.send_packet.install(&n.peer_vtable[bds::PeerSendPacket], reinterpret_cast<void *>(&sendPacket)) &&
              n.flush.install(&n.peer_vtable[bds::PeerFlush], reinterpret_cast<void *>(&flush)) &&
@@ -3074,6 +3158,11 @@ std::string enable(const Settings &settings, const endstone::PluginManager &plug
              n.send_for_position.install(address(bds::SendForPosition), reinterpret_cast<void *>(&sendForPosition),
                                          bds::SendForPositionPrologue) &&
              n.send.install(address(bds::Send), reinterpret_cast<void *>(&send)) &&
+             n.touch_others.install(address(bds::TouchOthers), reinterpret_cast<void *>(&touchOthers),
+                                    bds::TouchOthersPrologue) &&
+             sockets::start(n.base) &&
+             n.look_around.install(address(bds::LookAround), reinterpret_cast<void *>(&lookAround),
+                                   bds::LookAroundPrologue) &&
              n.for_each_user.install(address(bds::ForEachUser), reinterpret_cast<void *>(&forEachUser)) &&
              n.seen_entry.install(address(bds::SeenEntry), reinterpret_cast<void *>(&seenEntry));
         if (ok && settings.threads > 0) {
@@ -3083,6 +3172,9 @@ std::string enable(const Settings &settings, const endstone::PluginManager &plug
         if (ok) {
             installLocator(runtime);
             installEachPlayer(runtime);
+            if (settings.compress) {
+                compress::start(runtime, settings.threads);
+            }
         }
     }
     if (!ok) {
@@ -3099,13 +3191,15 @@ void disable()
     }
     deliverAll();
     settle();
+    compress::stop();
+    sockets::stop();
+    g->look_around.remove();
+    g->touch_others.remove();
     g->each_player.remove();
     g->tick_players.remove();
     g->update_waypoint.remove();
     g->update_place.remove();
-#ifdef BEDROCK_THREADS_COUNT
     g->locator_tick.remove();
-#endif
     g->create_connection.remove();
     g->send_player_location.remove();
 #ifdef BEDROCK_THREADS_VERIFY
@@ -3158,6 +3252,8 @@ Totals totals()
     std::printf("VERIFY %lu sends compared, %lu of them worked out later: %lu missing, %lu extra, %lu out of order\n",
                 verify.checked, verify.checked_later, verify.missing,
                 verify.extra, verify.unordered);
+    sockets::report();
+    compress::report();
     for (const auto &[kind, n] : verify.kinds) {
         std::printf("VERIFY %lu %s\n", n, kind.c_str());
     }
@@ -3180,7 +3276,13 @@ Totals totals()
         std::printf("TIME %s %.3f ms per round\n", what.c_str(), static_cast<double>(ns) / 1e6 / static_cast<double>(rounds[std::stoi(what)]));
     }
 #endif
-    return g ? g->totals : Totals{};
+    if (!g) {
+        return {};
+    }
+    const auto c = compress::totals();
+    g->totals.compressed = c.ready + c.late;
+    g->totals.compressed_late = c.late;
+    return g->totals;
 }
 
 }  // namespace network

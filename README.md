@@ -16,14 +16,18 @@ online, BDS spends most of each tick on one thread working out who gets which pa
 - **Building packets:** a mob, player or position that several players are told about is written once instead of once for
   each of them, and terrain is written directly instead of through the server's slow general way. As a precaution the server
   writes some of the terrain packets too; should one ever differ, it writes all of them from then on.
+- **Compression:** the server compresses what it sends to all players on one thread. Now several do that ahead of it.
+- **Network:** for every packet it sends or receives, the server's network thread goes through the connections of all
+  players. It is spared that wherever it leads to nothing.
+- **From 100 players on,** some things are done less often: what players see is worked out 10 times a second instead of 20
+  (an entity can show up 50 ms later), the locator bar is updated 5 times a second, and compression is quicker but weaker
+  (roughly 10 % more data to send). `many_players = false` turns this off.
 
 ## What it does not do
 
 It does **not** make the game itself multi-threaded. Mobs, blocks, redstone and commands still run on one thread, as BDS
 is closed source and not built for anything else. It helps when *players near each other* are the load. It will not help
 a server that is slow because of mob farms or redstone.
-
-Most of the gain comes from the first two points, not from the threads (see below).
 
 ## Requirements
 
@@ -49,6 +53,11 @@ restart. The log should say `Active with N worker thread(s)`. Back up your world
 | `threads` | `"auto"` | Worker threads. `"auto"` is one less than the cores, up to 8; `0` turns them off. |
 | `fast_lookup` | `true` | The lookup table |
 | `batching` | `true` | Collecting packets; the threads need this |
+| `compress` | `true` | Compressing on several threads |
+| `many_players` | `true` | Doing some things less often from 100 players on |
+
+Coming from an older version, replace the `.so` and restart. A `config.toml` that is there already stays as it is, and the new
+settings are on unless you add them.
 
 `/threads` (operators) shows what it has done; `/threads on` and `/threads off` switch the worker threads.
 
@@ -56,6 +65,22 @@ restart. The log should say `Active with N worker thread(s)`. Back up your world
 
 Server and bots shared one 4-core machine, so these numbers vary between runs. Bots were mining and walking near spawn,
 except where noted. A tick has to take under 50 ms for 20 ticks per second (TPS).
+
+Version 0.5.0, everyone standing at spawn, one run each. "Tick" is what the server reports as its tick time (MSPT):
+
+| Bots | TPS | Tick, average | Tick, 95 % are below | CPU time of the server thread per tick |
+|---|---|---|---|---|
+| 200 | 20.0 | 12 ms | 18 ms | 24 ms |
+| 250 | 20.0 | 15 ms | 23 ms | 28 ms |
+| 375 | 19.5 | 44 ms | 80 ms | 40 ms |
+
+The CPU time is higher because the server also reads what players send between ticks. **375 is more than this machine can
+hold:** the server's memory grew to 8 GB, which means that data piled up faster than it went out. That began at about 200
+to 250 players while others kept joining; with 250 online and nobody joining, memory stayed at 1.2 GB. 500 bots were asked
+for, and did not get in. Players who move apart cost much more (see "Players spread out").
+
+At 200 bots, switched back and forth in the same session, 0.5.0 took 7.0 ± 0.5 ms off the tick (13.9 instead of 20.9 ms)
+compared with 0.4.0, before the changes to the network were in.
 
 Version 0.4.0: average time to send one packet, with and without what is new since 0.3.0, switched every few seconds in the
 same session:

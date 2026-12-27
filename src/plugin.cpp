@@ -71,6 +71,10 @@ private:
             std::to_string(t.direct) + " sent the usual way; " + std::to_string(t.parallel) + " of " +
             std::to_string(t.ticks) + " deliveries and " + std::to_string(t.parallel_checks) + " of " +
             std::to_string(t.checks) + " visibility checks used several threads");
+        if (t.compressed > 0) {
+            say(std::to_string(t.compressed - t.compressed_late) + " of " + std::to_string(t.compressed) +
+                " batches were compressed ahead on other threads");
+        }
         if (t.listened) {
             say("Another plugin looks at every packet that is sent (PacketSendEvent), so packets are not collected.");
         }
@@ -94,7 +98,13 @@ private:
                                    "# Look players up in a table instead of walking the whole player list.\n"
                                    "fast_lookup = true\n\n"
                                    "# Collect the packets of a tick and write them to the players on the worker threads.\n"
-                                   "batching = true\n";
+                                   "batching = true\n\n"
+                                   "# Compress what players are sent on several threads instead of one.\n"
+                                   "compress = true\n\n"
+                                   "# From 100 players on: work out what players see 10 times a second instead of 20 (an entity can\n"
+                                   "# show up 50 ms later), update the locator bar 5 times a second, and compress quicker but less\n"
+                                   "# (roughly 10 % more data). false leaves all of that as it is.\n"
+                                   "many_players = true\n";
             return settings;
         }
         std::ifstream in(file);
@@ -119,6 +129,12 @@ private:
             else if (name == "batching" && is_bool) {
                 settings.batching = value == "true";
             }
+            else if (name == "compress" && is_bool) {
+                settings.compress = value == "true";
+            }
+            else if (name == "many_players" && is_bool) {
+                settings.many_players = value == "true";
+            }
             else if (!(name == "threads" && value == "auto")) {
                 getLogger().warning("config.toml: ignored {} = {}", name, value);
             }
@@ -129,7 +145,7 @@ private:
     bool active_ = false;
 };
 
-ENDSTONE_PLUGIN("bedrock_threads", "0.4.0", BedrockThreads)
+ENDSTONE_PLUGIN("bedrock_threads", "0.5.0", BedrockThreads)
 {
     description = "Makes sending packets to many players much cheaper, and spreads part of it over several threads";
     command("threads").description("Shows what Bedrock Threads has done, or turns its worker threads on or off").usages("/threads", "/threads (on|off)<state: ThreadsState>" THREADS_USAGE).permissions("bedrock_threads.command");

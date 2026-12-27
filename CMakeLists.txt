@@ -11,7 +11,7 @@ include(FetchContent)
 FetchContent_Declare(endstone GIT_REPOSITORY https://github.com/EndstoneMC/endstone.git GIT_TAG v0.11.18 GIT_SHALLOW TRUE SYSTEM)
 FetchContent_MakeAvailable(endstone)
 
-endstone_add_plugin(bedrock_threads src/plugin.cpp src/network.cpp src/patch.cpp)
+endstone_add_plugin(bedrock_threads src/plugin.cpp src/network.cpp src/patch.cpp src/compress.cpp src/sockets.cpp)
 target_compile_options(bedrock_threads PRIVATE -Wall -Wextra)
 
 option(BEDROCK_THREADS_VERIFY "Test build: compare with the server's own answers (slow)" OFF)

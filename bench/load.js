@@ -106,7 +106,10 @@ const procCpu = pid => Object.values(threadTimes(pid)).reduce((a, t) => a + t.cp
   // --ab ["command|command"]: two settings in turn (x, y, y, x, …) for --block seconds each, to compare them in the same world with the
   // same bots. Worker threads on and off if no commands are given.
   const phases = [], B = Number(args.block || 3)
+  // --at "10:command;20:command": commands for certain seconds of the measurement
+  const later = (args.at || '').split(';').filter(Boolean).map(c => [Number(c.split(':')[0]), c.slice(c.indexOf(':') + 1)]), marks = []
   for (let i = 0; i < Number(args.seconds); i++) {
+    for (const [t, c] of later) if (t === i) { tell(c); marks.push({ t: Date.now() / 1000, c }) }
     if (args.ab && i % B === 0) { const on = [0, 3].includes((i / B) % 4); tell(args.ab === true ? `threads ${on ? 'on' : 'off'}` : args.ab.split('|')[on ? 0 : 1]); phases.push({ on, t: Date.now() / 1000 }) }
     await sleep(1000); if (s.done !== undefined) throw new Error('server died: ' + s.done + '\n' + s.log.slice(-3000)) }
   walks = false
@@ -125,6 +128,10 @@ const procCpu = pid => Object.values(threadTimes(pid)).reduce((a, t) => a + t.cp
     say(`AB ${what}: on ${mean(phases.filter(f => f.on).map(f => f.ms)).toFixed(1)} ms, off ${mean(phases.filter(f => !f.on).map(f => f.ms)).toFixed(1)} ms; saves ${m.toFixed(1)} ± ${se.toFixed(1)} ms (standard error, ${d.length} pairs): ${d.map(x => x.toFixed(1)).join(' ')}`)
     }
   }
+  if (marks.length) [{ t: from, c: 'before' }, ...marks].forEach((m, i, all) => {
+    const end = all[i + 1]?.t ?? to, r = rows.filter(r => r[0] >= m.t + 2 && r[0] <= end)
+    if (r.length > 1) say(`${m.c}: ${cpuPerTick(m.t + 2, end).toFixed(1)} ms of CPU time per tick, ${((r.at(-1)[1] - r[0][1]) / (r.at(-1)[0] - r[0][0])).toFixed(1)} TPS, ${r.at(-1)[3]} players`)
+  })
   if (args.order === 'fan') say(`after: ${spreadOut(await where(), centre)}`)
   const act = fs.readFileSync(env.BENCH_CSV, 'utf8').trim().split('\n').slice(1).map(l => l.split(',')).filter(r => r[4]).map(r => Number(r[4]))
   const by = {}
